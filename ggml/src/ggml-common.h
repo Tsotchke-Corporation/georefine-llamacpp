@@ -299,6 +299,32 @@ typedef struct {
 } block_ptq1_0;
 static_assert(sizeof(block_ptq1_0) == sizeof(ggml_half) + QK_PTQ1_0 / 64 + (QK_PTQ1_0 - 4 * QK_PTQ1_0 / 64) / 5, "wrong ptq1_0 block size/padding");
 
+// GeoRefine Focal-E8 shifted 8D lattice blocks (32 x 8D vectors = 256 weights per block)
+#define QK_GEOREFINE_E8 256
+
+// 1.6875 bpw: 13-bit balanced shifted E8 (54 B / 256 weights)
+typedef struct {
+    ggml_half d;
+    uint8_t qs[52]; // 13 little-endian uint32_t words packing 32 x 13-bit codewords LSB-first
+} block_georefine_e8_13b;
+static_assert(sizeof(block_georefine_e8_13b) == sizeof(ggml_half) + 52, "wrong georefine_e8_13b block size/padding");
+
+// 1.8125 bpw: 14-bit balanced shifted E8 precision shell (58 B / 256 weights)
+typedef struct {
+    ggml_half d;
+    uint8_t qs[56]; // 14 little-endian uint32_t words packing 32 x 14-bit codewords LSB-first
+} block_georefine_e8_14b;
+static_assert(sizeof(block_georefine_e8_14b) == sizeof(ggml_half) + 56, "wrong georefine_e8_14b block size/padding");
+
+// 3.125 bpw: 2-stage 12-bit isotropic shifted E8 (100 B / 256 weights)
+typedef struct {
+    ggml_half d1;
+    ggml_half d2;
+    uint8_t qs1[48]; // 12 little-endian uint32_t words packing 32 x 12-bit stage-1 codewords LSB-first
+    uint8_t qs2[48]; // 12 little-endian uint32_t words packing 32 x 12-bit stage-2 residual codewords LSB-first
+} block_georefine_e8_12b_2s;
+static_assert(sizeof(block_georefine_e8_12b_2s) == 2 * sizeof(ggml_half) + 96, "wrong georefine_e8_12b_2s block size/padding");
+
 //
 // Super-block quantization structures
 //

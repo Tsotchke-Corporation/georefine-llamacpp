@@ -109,6 +109,9 @@
 #define N_R0_TQ2_0 4
 #define N_SG_TQ2_0 2
 
+#define N_R0_GEOREFINE_E8 2
+#define N_SG_GEOREFINE_E8 4
+
 // function constants offsets
 #define FC_FLASH_ATTN_EXT_PAD          100
 #define FC_FLASH_ATTN_EXT_BLK          200

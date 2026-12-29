@@ -2,6 +2,7 @@
 
 #include "common-float.cuh"
 #include "common-math.cuh"
+#include "georefine-e8.cuh"
 
 #include <cstdint>
 
@@ -1441,6 +1442,70 @@ static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(
 
     const float d = __half2float(bq4->d) * __low2float(bq8_1[iqs/4].ds);
     return d * sumi;
+}
+
+#define VDR_GEOREFINE_E8_13B_Q8_1_MMVQ    1
+#define VDR_GEOREFINE_E8_14B_Q8_1_MMVQ    1
+#define VDR_GEOREFINE_E8_12B_2S_Q8_1_MMVQ 1
+
+template <int bits, typename block_t>
+static __device__ __forceinline__ float vec_dot_georefine_e8_1s_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    const block_t * bq = (const block_t *) vbq + kbx;
+
+    int sumi = 0;
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const uint32_t code = georefine_extract_code<bits>(bq->qs, 4 * iqs + l);
+        const int2 q = georefine_decode_vec8_int8x4<bits>(code);
+
+        const int u0 = get_int_b4(bq8_1[iqs].qs, 2 * l + 0);
+        const int u1 = get_int_b4(bq8_1[iqs].qs, 2 * l + 1);
+
+        sumi = ggml_cuda_dp4a(q.x, u0, sumi);
+        sumi = ggml_cuda_dp4a(q.y, u1, sumi);
+    }
+
+    const float d = 0.25f * __half2float(bq->d) * __low2float(bq8_1[iqs].ds);
+    return d * sumi;
+}
+
+static __device__ __forceinline__ float vec_dot_georefine_e8_13b_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    return vec_dot_georefine_e8_1s_q8_1<13, block_georefine_e8_13b>(vbq, bq8_1, kbx, iqs);
+}
+
+static __device__ __forceinline__ float vec_dot_georefine_e8_14b_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    return vec_dot_georefine_e8_1s_q8_1<14, block_georefine_e8_14b>(vbq, bq8_1, kbx, iqs);
+}
+
+static __device__ __forceinline__ float vec_dot_georefine_e8_12b_2s_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    const block_georefine_e8_12b_2s * bq = (const block_georefine_e8_12b_2s *) vbq + kbx;
+
+    int sumi1 = 0;
+    int sumi2 = 0;
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const uint32_t c1 = georefine_extract_code<12>(bq->qs1, 4 * iqs + l);
+        const uint32_t c2 = georefine_extract_code<12>(bq->qs2, 4 * iqs + l);
+        const int2 q1 = georefine_decode_vec8_int8x4<12>(c1);
+        const int2 q2 = georefine_decode_vec8_int8x4<12>(c2);
+
+        const int u0 = get_int_b4(bq8_1[iqs].qs, 2 * l + 0);
+        const int u1 = get_int_b4(bq8_1[iqs].qs, 2 * l + 1);
+
+        sumi1 = ggml_cuda_dp4a(q1.x, u0, sumi1);
+        sumi1 = ggml_cuda_dp4a(q1.y, u1, sumi1);
+        sumi2 = ggml_cuda_dp4a(q2.x, u0, sumi2);
+        sumi2 = ggml_cuda_dp4a(q2.y, u1, sumi2);
+    }
+
+    const float d8 = 0.25f * __low2float(bq8_1[iqs].ds);
+    return d8 * (__half2float(bq->d1) * sumi1 + __half2float(bq->d2) * sumi2);
 }
 
 // The 6-bit scales 4*ksc .. 4*ksc + 3 of a q3_K block, minus 32, as int8.

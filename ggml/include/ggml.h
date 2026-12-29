@@ -261,7 +261,10 @@ extern "C" {
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
         GGML_TYPE_PTQ1_0  = 143, // ternary, group 128
-        GGML_TYPE_COUNT   = 144,
+        GGML_TYPE_GEOREFINE_E8_13B    = 144, // GeoRefine Focal-E8 13-bit, group 256 (54 B)
+        GGML_TYPE_GEOREFINE_E8_14B    = 145, // GeoRefine Focal-E8 14-bit, group 256 (58 B)
+        GGML_TYPE_GEOREFINE_E8_12B_2S = 146, // GeoRefine Focal-E8 2-stage 12-bit iso, group 256 (100 B)
+        GGML_TYPE_COUNT   = 147,
     };
 
     // [TAG_GGML_PREC]

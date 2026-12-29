@@ -98,6 +98,9 @@ static bool ggml_metal_mul_mv_mma_type_supported(enum ggml_type type) {
         case GGML_TYPE_IQ4_NL:
         case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_TQ2_0:
+        case GGML_TYPE_GEOREFINE_E8_13B:
+        case GGML_TYPE_GEOREFINE_E8_14B:
+        case GGML_TYPE_GEOREFINE_E8_12B_2S:
         case GGML_TYPE_F8_E4M3:
             return true;
         default:
@@ -132,6 +135,9 @@ static int64_t ggml_metal_mul_mv_mma_rows_min(enum ggml_type type) {
         case GGML_TYPE_F32:
             return 6;
         case GGML_TYPE_TQ2_0:
+        case GGML_TYPE_GEOREFINE_E8_13B:
+        case GGML_TYPE_GEOREFINE_E8_14B:
+        case GGML_TYPE_GEOREFINE_E8_12B_2S:
             return 5;
         case GGML_TYPE_BF16:
             return 4;

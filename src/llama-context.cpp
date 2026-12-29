@@ -80,9 +80,18 @@ static void llama_verify_hadamard_graph(
             continue;
         }
         const ggml_tensor * src = unwrap(node->src[1]);
-        const bool transformed = src && src->op == GGML_OP_MUL_MAT &&
-            ((const int32_t *) src->op_params)[1] == GGML_HINT_SRC0_IS_HADAMARD &&
-            src->src[0] == it->second.rot;
+        bool transformed = false;
+        if (it->second.rot_outer) {
+            // Kronecker transform ends with reshape_4d -> cont -> permute -> mul_mat(rot_outer, ...)
+            const ggml_tensor * p = src;
+            if (p && p->op == GGML_OP_CONT) { p = unwrap(p->src[0]); }
+            if (p && p->op == GGML_OP_PERMUTE) { p = unwrap(p->src[0]); }
+            transformed = p && p->op == GGML_OP_MUL_MAT && p->src[0] == it->second.rot_outer;
+        } else {
+            transformed = src && src->op == GGML_OP_MUL_MAT &&
+                ((const int32_t *) src->op_params)[1] == GGML_HINT_SRC0_IS_HADAMARD &&
+                src->src[0] == it->second.rot;
+        }
         if (!transformed) {
             throw std::runtime_error(format(
                 "Hadamard-folded weight '%s' is consumed without its activation transform; "

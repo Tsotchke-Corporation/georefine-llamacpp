@@ -2355,6 +2355,8 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
         }
     }
 
+    ml.get_arr(LLM_KV_GEOREFINE_KRONECKER_WEIGHT_NAMES, hdmd.kronecker_weights, false);
+
     if (hdmd.tied_output) {
         if (hadamard_version != 2) {
             throw std::runtime_error("prism.hadamard.tied_output requires version 2");
@@ -2372,7 +2374,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
 // make one Hadamard matrix per block size and one sign vector per width (the GGUF does not contain them)
 // each tensor goes on the buffer type of its weights (never a CPU extra type), and each transform goes in hdmd.rot or hdmd.inv
 void llama_model_base::load_tensors_hadamard() {
-    if (hdmd.weight_blocks.empty() && hdmd.inverse_blocks.empty()) {
+    if (hdmd.weight_blocks.empty() && hdmd.inverse_blocks.empty() && hdmd.kronecker_weights.empty()) {
         return;
     }
 
@@ -2529,6 +2531,120 @@ void llama_model_base::load_tensors_hadamard() {
                 throw std::runtime_error(format("prism.hadamard: bad GDN head geometry for %s", weight_name.c_str()));
             }
             target->emplace(weight, transform);
+        }
+    }
+
+    // GeoRefine Focal-E8 Kronecker Hadamard rotations: (H_outer (x) H_inner) for 6144 = 12*512 and 17408 = 68*256
+    if (!hdmd.kronecker_weights.empty()) {
+        auto make_sylvester = [&](uint32_t order, ggml_backend_buffer_type_t buft) -> ggml_tensor * {
+            auto it = std::find_if(rotations.begin(), rotations.end(),
+                    [order, buft](const hadamard_rotation & r) { return r.block_size == order && r.buft == buft; });
+            if (it != rotations.end()) {
+                return it->tensor;
+            }
+            ggml_init_params params = { ggml_tensor_overhead(), NULL, true };
+            ggml_context_ptr ctx { ggml_init(params) };
+            ggml_tensor * t = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, order, order);
+            char nm[GGML_MAX_NAME];
+            snprintf(nm, sizeof(nm), "georefine.hadamard.syl.%u", order);
+            ggml_set_name(t, nm);
+            ggml_backend_buffer_ptr buf { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft) };
+            ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            std::vector<float> data((size_t) order * order);
+            const float scale = 1.0f / sqrtf((float) order);
+            for (uint32_t r = 0; r < order; ++r) {
+                for (uint32_t c = 0; c < order; ++c) {
+                    uint32_t p = r & c;
+                    p ^= p >> 16; p ^= p >> 8; p ^= p >> 4; p ^= p >> 2; p ^= p >> 1;
+                    data[(size_t) r * order + c] = (p & 1) ? -scale : scale;
+                }
+            }
+            ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
+            std::vector<ggml_backend_buffer_ptr> bufs;
+            bufs.emplace_back(std::move(buf));
+            pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(bufs));
+            rotations.push_back({ order, buft, t });
+            return t;
+        };
+
+        std::map<std::pair<uint32_t, ggml_backend_buffer_type_t>, ggml_tensor *> paley_cache;
+        auto make_paley_T = [&](uint32_t order, ggml_backend_buffer_type_t buft) -> ggml_tensor * {
+            auto key = std::make_pair(order, buft);
+            auto pit = paley_cache.find(key);
+            if (pit != paley_cache.end()) {
+                return pit->second;
+            }
+            const uint32_t q = order - 1;
+            std::vector<uint8_t> is_qr(q, 0);
+            for (uint32_t x = 1; x < q; ++x) {
+                is_qr[(x * x) % q] = 1;
+            }
+            // Build H (Paley Type-I) and store H^T so ggml_mul_mat(rot_outer, y) computes y @ H
+            std::vector<float> hT((size_t) order * order, 0.0f);
+            const float scale = 1.0f / sqrtf((float) order);
+            for (uint32_t r = 0; r < order; ++r) {
+                for (uint32_t c = 0; c < order; ++c) {
+                    float val = 0.0f;
+                    if (r == 0 && c == 0) {
+                        val = 1.0f;
+                    } else if (r == 0) {
+                        val = 1.0f;
+                    } else if (c == 0) {
+                        val = -1.0f;
+                    } else if (r == c) {
+                        val = 1.0f;
+                    } else {
+                        uint32_t diff = ((r - 1) + q - (c - 1)) % q;
+                        val = is_qr[diff] ? 1.0f : -1.0f;
+                    }
+                    // Store transposed: hT[c, r] = H[r, c]
+                    hT[(size_t) c * order + r] = val * scale;
+                }
+            }
+            ggml_init_params params = { ggml_tensor_overhead(), NULL, true };
+            ggml_context_ptr ctx { ggml_init(params) };
+            ggml_tensor * t = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, order, order);
+            char nm[GGML_MAX_NAME];
+            snprintf(nm, sizeof(nm), "georefine.hadamard.paleyT.%u", order);
+            ggml_set_name(t, nm);
+            ggml_backend_buffer_ptr buf { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft) };
+            ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            ggml_backend_tensor_set(t, hT.data(), 0, hT.size() * sizeof(float));
+            std::vector<ggml_backend_buffer_ptr> bufs;
+            bufs.emplace_back(std::move(buf));
+            pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(bufs));
+            paley_cache.emplace(key, t);
+            return t;
+        };
+
+        for (const auto & weight_name : hdmd.kronecker_weights) {
+            const ggml_tensor * weight = get_tensor(weight_name.c_str());
+            if (!weight || !weight->buffer) {
+                throw std::runtime_error(format("georefine.focal.kronecker weight not found: %s", weight_name.c_str()));
+            }
+            ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(weight->buffer);
+            if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft)) {
+                if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    buft = ggml_backend_dev_buffer_type(dev);
+                }
+            }
+            uint32_t mo = 0, mi = 0;
+            if (weight->ne[0] == 6144) {
+                mo = 12; mi = 512;
+            } else if (weight->ne[0] == 17408) {
+                mo = 68; mi = 256;
+            } else {
+                throw std::runtime_error(format("georefine.focal.kronecker unsupported in_dim=%lld for %s",
+                    (long long) weight->ne[0], weight_name.c_str()));
+            }
+            ggml_tensor * rot_inner = make_sylvester(mi, buft);
+            ggml_tensor * rot_outer = make_paley_T(mo, buft);
+            llama_hadamard_transform tr { rot_inner, nullptr, rot_outer };
+            if (hdmd.gdn_v_grouped && weight_name.find(".ssm_out.") != std::string::npos &&
+                !tr.set_gdn_v_perm(weight->ne[0], hparams.ssm_dt_rank, hparams.ssm_n_group)) {
+                throw std::runtime_error(format("georefine.focal.kronecker: bad GDN head geometry for %s", weight_name.c_str()));
+            }
+            hdmd.rot.emplace(weight, tr);
         }
     }
 

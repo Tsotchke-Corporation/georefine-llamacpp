@@ -7749,6 +7749,9 @@ class GGMLQuantizationType(IntEnum):
     Q2_0    = 42
     F8_E4M3 = 43
     PTQ1_0  = 143
+    GEOREFINE_E8_13B    = 144
+    GEOREFINE_E8_14B    = 145
+    GEOREFINE_E8_12B_2S = 146
 
 
 class ExpertGatingFuncType(IntEnum):
@@ -8008,6 +8011,9 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.Q2_0:    (64, 2 + 16),
     GGMLQuantizationType.F8_E4M3: (1, 1),
     GGMLQuantizationType.PTQ1_0:  (128, 2 + 24 + 2),
+    GGMLQuantizationType.GEOREFINE_E8_13B:    (256, 2 + 52),
+    GGMLQuantizationType.GEOREFINE_E8_14B:    (256, 2 + 56),
+    GGMLQuantizationType.GEOREFINE_E8_12B_2S: (256, 4 + 96),
 }
 
 

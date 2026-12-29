@@ -3,6 +3,7 @@
 #include "common.cuh"
 #include "common-float.cuh"
 #include "convert.cuh"
+#include "georefine-e8.cuh"
 
 typedef void (*dequantize_kernel_t)(const void * vx, const int64_t ib, const int iqs, float2 & v);
 
@@ -456,5 +457,50 @@ static __device__ __forceinline__ void dequantize_mxfp4(const void * vx, const i
     for (int j = 0; j < 4; ++j) {
         y[j+ 0] = ggml_cuda_cast<dst_t>(d * kvalues_mxfp4[q4[j] & 0xf]*0.5f);
         y[j+16] = ggml_cuda_cast<dst_t>(d * kvalues_mxfp4[q4[j] >>  4]*0.5f);
+    }
+}
+
+template<typename dst_t>
+static __device__ __forceinline__ void dequantize_georefine_e8_13b(const void * vx, const int64_t ib, dst_t * yy, const int tid) {
+    const block_georefine_e8_13b * x = (const block_georefine_e8_13b *) vx;
+    const float d = 0.25f * __half2float(x[ib].d);
+    const uint32_t code = georefine_extract_code<13>(x[ib].qs, tid);
+    const int2 q = georefine_decode_vec8_int8x4<13>(code);
+    dst_t * y = yy + 8 * tid;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        y[j + 0] = ggml_cuda_cast<dst_t>(d * (float)(int8_t)((q.x >> (8 * j)) & 0xFF));
+        y[j + 4] = ggml_cuda_cast<dst_t>(d * (float)(int8_t)((q.y >> (8 * j)) & 0xFF));
+    }
+}
+
+template<typename dst_t>
+static __device__ __forceinline__ void dequantize_georefine_e8_14b(const void * vx, const int64_t ib, dst_t * yy, const int tid) {
+    const block_georefine_e8_14b * x = (const block_georefine_e8_14b *) vx;
+    const float d = 0.25f * __half2float(x[ib].d);
+    const uint32_t code = georefine_extract_code<14>(x[ib].qs, tid);
+    const int2 q = georefine_decode_vec8_int8x4<14>(code);
+    dst_t * y = yy + 8 * tid;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        y[j + 0] = ggml_cuda_cast<dst_t>(d * (float)(int8_t)((q.x >> (8 * j)) & 0xFF));
+        y[j + 4] = ggml_cuda_cast<dst_t>(d * (float)(int8_t)((q.y >> (8 * j)) & 0xFF));
+    }
+}
+
+template<typename dst_t>
+static __device__ __forceinline__ void dequantize_georefine_e8_12b_2s(const void * vx, const int64_t ib, dst_t * yy, const int tid) {
+    const block_georefine_e8_12b_2s * x = (const block_georefine_e8_12b_2s *) vx;
+    const float d1 = 0.25f * __half2float(x[ib].d1);
+    const float d2 = 0.25f * __half2float(x[ib].d2);
+    const uint32_t c1 = georefine_extract_code<12>(x[ib].qs1, tid);
+    const uint32_t c2 = georefine_extract_code<12>(x[ib].qs2, tid);
+    const int2 qa = georefine_decode_vec8_int8x4<12>(c1);
+    const int2 qb = georefine_decode_vec8_int8x4<12>(c2);
+    dst_t * y = yy + 8 * tid;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        y[j + 0] = ggml_cuda_cast<dst_t>(d1 * (float)(int8_t)((qa.x >> (8 * j)) & 0xFF) + d2 * (float)(int8_t)((qb.x >> (8 * j)) & 0xFF));
+        y[j + 4] = ggml_cuda_cast<dst_t>(d1 * (float)(int8_t)((qa.y >> (8 * j)) & 0xFF) + d2 * (float)(int8_t)((qb.y >> (8 * j)) & 0xFF));
     }
 }

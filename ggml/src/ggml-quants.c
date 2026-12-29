@@ -2598,6 +2598,124 @@ size_t quantize_ptq1_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst
     return nrow * row_size;
 }
 
+// ====================== GeoRefine Focal-E8 (12b_2s, 13b, 14b)
+
+static const uint8_t georefine_e8_12b_iso_mask[16] = {
+    0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40,
+    0x80, 0x03, 0x0c, 0x30, 0xc0, 0x05, 0x12, 0x48
+};
+static const uint8_t georefine_e8_13b_mask[32] = {
+    0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40,
+    0x80, 0x05, 0x09, 0x21, 0x41, 0x81, 0x06, 0x0a,
+    0x12, 0x42, 0x82, 0x0c, 0x14, 0x24, 0x84, 0x18,
+    0x28, 0x48, 0x30, 0x50, 0x90, 0x60, 0xa0, 0xc0
+};
+static const uint8_t georefine_e8_14b_mask[64] = {
+    0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40,
+    0x80, 0x03, 0x05, 0x09, 0x11, 0x21, 0x41, 0x81,
+    0x06, 0x0a, 0x12, 0x22, 0x42, 0x82, 0x0c, 0x14,
+    0x24, 0x44, 0x84, 0x18, 0x28, 0x48, 0x88, 0x30,
+    0x50, 0x90, 0x60, 0xa0, 0xc0, 0x01, 0x02, 0x04,
+    0x08, 0x10, 0x20, 0x40, 0x80, 0x07, 0x13, 0x83,
+    0x25, 0x19, 0x89, 0x91, 0xc1, 0x26, 0x1a, 0x8a,
+    0x92, 0xc2, 0x4c, 0x54, 0xa4, 0x58, 0xa8, 0xb0
+};
+
+static inline uint32_t georefine_read_u32_le(const uint8_t * p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static inline uint32_t georefine_extract_code(const uint8_t * qs, int idx, int bits) {
+    const int bit_off = idx * bits;
+    const int w = bit_off >> 5;
+    const int b = bit_off & 31;
+    const uint32_t mask = (1u << bits) - 1u;
+    uint32_t lo = georefine_read_u32_le(qs + 4 * w);
+    if (b + bits <= 32) {
+        return (lo >> b) & mask;
+    }
+    uint32_t hi = georefine_read_u32_le(qs + 4 * (w + 1));
+    return ((lo >> b) | (hi << (32 - b))) & mask;
+}
+
+static inline uint32_t georefine_popcount8(uint32_t v) {
+    v &= 0xFFu;
+    v = v - ((v >> 1) & 0x55u);
+    v = (v & 0x33u) + ((v >> 2) & 0x33u);
+    return (v + (v >> 4)) & 0x0Fu;
+}
+
+static inline void georefine_decode_vec8(uint32_t code, int bits, float scale, float * out, int accumulate) {
+    const uint32_t row = code >> 7;
+    const uint32_t mag_id = row >> 1;
+    const float delta = (row & 1u) ? 0.25f : -0.25f;
+    const uint32_t sbits = code & 0x7Fu;
+    uint8_t mask = 0;
+    int is_outer = 0;
+    if (bits == 12) {
+        mask = georefine_e8_12b_iso_mask[mag_id & 15u];
+    } else if (bits == 13) {
+        mask = georefine_e8_13b_mask[mag_id & 31u];
+    } else {
+        mask = georefine_e8_14b_mask[mag_id & 63u];
+        is_outer = (mag_id >= 37u && mag_id <= 44u);
+    }
+    const uint32_t p_base = is_outer ? 0u : (georefine_popcount8(mask) & 1u);
+    const uint32_t b7 = (p_base + georefine_popcount8(sbits)) & 1u;
+    const uint32_t s8 = sbits | (b7 << 7);
+    const float boost = is_outer ? 2.0f : 1.0f;
+    for (int j = 0; j < 8; ++j) {
+        const float a = 0.5f + (((mask >> j) & 1u) ? boost : 0.0f);
+        const float s = ((s8 >> j) & 1u) ? -1.0f : 1.0f;
+        const float val = scale * (s * a + delta);
+        if (accumulate) {
+            out[j] += val;
+        } else {
+            out[j] = val;
+        }
+    }
+}
+
+void dequantize_row_georefine_e8_13b(const block_georefine_e8_13b * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_GEOREFINE_E8 == 0);
+    const int64_t nb = k / QK_GEOREFINE_E8;
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        for (int v = 0; v < 32; ++v) {
+            const uint32_t code = georefine_extract_code(x[i].qs, v, 13);
+            georefine_decode_vec8(code, 13, d, y + i * QK_GEOREFINE_E8 + v * 8, 0);
+        }
+    }
+}
+
+void dequantize_row_georefine_e8_14b(const block_georefine_e8_14b * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_GEOREFINE_E8 == 0);
+    const int64_t nb = k / QK_GEOREFINE_E8;
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        for (int v = 0; v < 32; ++v) {
+            const uint32_t code = georefine_extract_code(x[i].qs, v, 14);
+            georefine_decode_vec8(code, 14, d, y + i * QK_GEOREFINE_E8 + v * 8, 0);
+        }
+    }
+}
+
+void dequantize_row_georefine_e8_12b_2s(const block_georefine_e8_12b_2s * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_GEOREFINE_E8 == 0);
+    const int64_t nb = k / QK_GEOREFINE_E8;
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d1 = GGML_FP16_TO_FP32(x[i].d1);
+        const float d2 = GGML_FP16_TO_FP32(x[i].d2);
+        for (int v = 0; v < 32; ++v) {
+            const uint32_t c1 = georefine_extract_code(x[i].qs1, v, 12);
+            const uint32_t c2 = georefine_extract_code(x[i].qs2, v, 12);
+            float * out = y + i * QK_GEOREFINE_E8 + v * 8;
+            georefine_decode_vec8(c1, 12, d1, out, 0);
+            georefine_decode_vec8(c2, 12, d2, out, 1);
+        }
+    }
+}
+
 // ====================== "True" 2-bit (de)-quantization
 
 void dequantize_row_iq2_xxs(const block_iq2_xxs * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
@@ -5811,6 +5929,23 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_PTQ1_0:
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_ptq1_0, data, nb);
+            } break;
+        case GGML_TYPE_GEOREFINE_E8_13B:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_georefine_e8_13b, data, nb);
+            } break;
+        case GGML_TYPE_GEOREFINE_E8_14B:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_georefine_e8_14b, data, nb);
+            } break;
+        case GGML_TYPE_GEOREFINE_E8_12B_2S:
+            {
+                const block_georefine_e8_12b_2s * q = (const block_georefine_e8_12b_2s *) data;
+                for (size_t i = 0; i < nb; ++i) {
+                    if (!validate_fp16(q[i].d1, i) || !validate_fp16(q[i].d2, i)) {
+                        return false;
+                    }
+                }
             } break;
         case GGML_TYPE_IQ1_S:
             {

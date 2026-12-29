@@ -196,6 +196,30 @@ struct ggml_cuda_type_traits<GGML_TYPE_IQ3_S> {
     static constexpr int bs = sizeof(block_iq3_s);
 };
 
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_GEOREFINE_E8_13B> {
+    static constexpr int qk = QK_GEOREFINE_E8;
+    static constexpr int qr = 8;
+    static constexpr int qi = 8;
+    static constexpr int bs = sizeof(block_georefine_e8_13b);
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_GEOREFINE_E8_14B> {
+    static constexpr int qk = QK_GEOREFINE_E8;
+    static constexpr int qr = 8;
+    static constexpr int qi = 8;
+    static constexpr int bs = sizeof(block_georefine_e8_14b);
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_GEOREFINE_E8_12B_2S> {
+    static constexpr int qk = QK_GEOREFINE_E8;
+    static constexpr int qr = 8;
+    static constexpr int qi = 8;
+    static constexpr int bs = sizeof(block_georefine_e8_12b_2s);
+};
+
 enum mmq_q8_1_ds_layout {
     MMQ_Q8_1_DS_LAYOUT_D4,
     MMQ_Q8_1_DS_LAYOUT_DS4,

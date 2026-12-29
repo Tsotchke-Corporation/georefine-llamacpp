@@ -3491,6 +3491,158 @@ kernel void kernel_mul_mv_tq2_0_f32(
     kernel_mul_mv_tq2_0_f32_impl<N_R0_TQ2_0, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
 }
 
+template<int nr0, int bits, typename block_t, typename args_t>
+void kernel_mul_mv_georefine_e8_1s_f32_impl(
+        args_t args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem,
+        uint3  tgpig,
+        ushort tiisg,
+        ushort sgitg) {
+    (void) shmem;
+    const short NSG = FC_mul_mv_nsg;
+    const int nb = args.ne00 / QK_GEOREFINE_E8;
+    const int r0 = tgpig.x;
+    const int r1 = tgpig.y;
+    const int im = tgpig.z;
+    const int first_row = (r0 * NSG + sgitg) * nr0;
+
+    const uint i12 = im % FC_mul_mv_ne12;
+    const uint i13 = im / FC_mul_mv_ne12;
+    const uint64_t offset1 = r1 * args.nb11 + i12 * args.nb12 + i13 * args.nb13;
+    device const float4 * yb4 = (device const float4 *) (src1 + offset1);
+
+    device const block_t * ax[nr0];
+    for (int row = 0; row < nr0; ++row) {
+        const uint64_t offset0 = (first_row + row) * args.nb01 + (i12 / FC_mul_mv_r2) * args.nb02 + (i13 / FC_mul_mv_r3) * args.nb03;
+        ax[row] = (device const block_t *) (src0 + offset0);
+    }
+
+    float sumf[nr0] = { 0.f };
+    const short bit_off = tiisg * bits;
+    const short w_idx = bit_off >> 5;
+    const short b_off = bit_off & 31;
+    const uint c_mask = (1u << bits) - 1u;
+    const bool spans = (b_off + bits) > 32;
+
+    for (int ib = 0; ib < nb; ++ib) {
+        const float4 y0 = yb4[ib * 64 + 2 * tiisg + 0];
+        const float4 y1 = yb4[ib * 64 + 2 * tiisg + 1];
+        FOR_UNROLL (short row = 0; row < nr0; ++row) {
+            if (first_row + row < args.ne01) {
+                device const block_t & xb = ax[row][ib];
+                const uint lane_w = (tiisg < bits) ? georefine_read_u32_le(xb.qs + 4 * tiisg) : 0u;
+                const uint lo = simd_shuffle(lane_w, w_idx);
+                const uint hi = simd_shuffle(lane_w, w_idx + 1);
+                const uint code = spans ? (((lo >> b_off) | (hi << (32 - b_off))) & c_mask) : ((lo >> b_off) & c_mask);
+                float4 w0, w1;
+                georefine_decode_vec8_pair(code, bits, (float) xb.d, w0, w1, false);
+                sumf[row] += dot(w0, y0) + dot(w1, y1);
+            }
+        }
+    }
+
+    device float * dst_f32 = (device float *) dst + (uint64_t)im * args.ne0 * args.ne1 + (uint64_t)r1 * args.ne0;
+    for (int row = 0; row < nr0; ++row) {
+        const float tot = simd_sum(sumf[row]);
+        if (tiisg == 0 && first_row + row < args.ne01) {
+            dst_f32[first_row + row] = tot;
+        }
+    }
+}
+
+template<int nr0, typename args_t>
+void kernel_mul_mv_georefine_e8_12b_2s_f32_impl(
+        args_t args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem,
+        uint3  tgpig,
+        ushort tiisg,
+        ushort sgitg) {
+    (void) shmem;
+    const short NSG = FC_mul_mv_nsg;
+    const int nb = args.ne00 / QK_GEOREFINE_E8;
+    const int r0 = tgpig.x;
+    const int r1 = tgpig.y;
+    const int im = tgpig.z;
+    const int first_row = (r0 * NSG + sgitg) * nr0;
+
+    const uint i12 = im % FC_mul_mv_ne12;
+    const uint i13 = im / FC_mul_mv_ne12;
+    const uint64_t offset1 = r1 * args.nb11 + i12 * args.nb12 + i13 * args.nb13;
+    device const float4 * yb4 = (device const float4 *) (src1 + offset1);
+
+    device const block_georefine_e8_12b_2s * ax[nr0];
+    for (int row = 0; row < nr0; ++row) {
+        const uint64_t offset0 = (first_row + row) * args.nb01 + (i12 / FC_mul_mv_r2) * args.nb02 + (i13 / FC_mul_mv_r3) * args.nb03;
+        ax[row] = (device const block_georefine_e8_12b_2s *) (src0 + offset0);
+    }
+
+    float sumf[nr0] = { 0.f };
+    const short bit_off = tiisg * 12;
+    const short w_idx = bit_off >> 5;
+    const short b_off = bit_off & 31;
+    const bool spans = (b_off + 12) > 32;
+
+    for (int ib = 0; ib < nb; ++ib) {
+        const float4 y0 = yb4[ib * 64 + 2 * tiisg + 0];
+        const float4 y1 = yb4[ib * 64 + 2 * tiisg + 1];
+        FOR_UNROLL (short row = 0; row < nr0; ++row) {
+            if (first_row + row < args.ne01) {
+                device const block_georefine_e8_12b_2s & xb = ax[row][ib];
+                const uint lane_w1 = (tiisg < 12) ? georefine_read_u32_le(xb.qs1 + 4 * tiisg) : 0u;
+                const uint lane_w2 = (tiisg < 12) ? georefine_read_u32_le(xb.qs2 + 4 * tiisg) : 0u;
+                const uint lo1 = simd_shuffle(lane_w1, w_idx);
+                const uint hi1 = simd_shuffle(lane_w1, w_idx + 1);
+                const uint lo2 = simd_shuffle(lane_w2, w_idx);
+                const uint hi2 = simd_shuffle(lane_w2, w_idx + 1);
+                const uint c1 = spans ? (((lo1 >> b_off) | (hi1 << (32 - b_off))) & 0xFFFu) : ((lo1 >> b_off) & 0xFFFu);
+                const uint c2 = spans ? (((lo2 >> b_off) | (hi2 << (32 - b_off))) & 0xFFFu) : ((lo2 >> b_off) & 0xFFFu);
+                float4 w0, w1;
+                georefine_decode_vec8_pair(c1, 12, (float) xb.d1, w0, w1, false);
+                georefine_decode_vec8_pair(c2, 12, (float) xb.d2, w0, w1, true);
+                sumf[row] += dot(w0, y0) + dot(w1, y1);
+            }
+        }
+    }
+
+    device float * dst_f32 = (device float *) dst + (uint64_t)im * args.ne0 * args.ne1 + (uint64_t)r1 * args.ne0;
+    for (int row = 0; row < nr0; ++row) {
+        const float tot = simd_sum(sumf[row]);
+        if (tiisg == 0 && first_row + row < args.ne01) {
+            dst_f32[first_row + row] = tot;
+        }
+    }
+}
+
+[[host_name("kernel_mul_mv_georefine_e8_13b_f32")]]
+kernel void kernel_mul_mv_georefine_e8_13b_f32(
+        constant ggml_metal_kargs_mul_mv & args,
+        device const char * src0, device const char * src1, device char * dst,
+        uint3 tgpig[[threadgroup_position_in_grid]], ushort tiisg[[thread_index_in_simdgroup]], ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    kernel_mul_mv_georefine_e8_1s_f32_impl<N_R0_GEOREFINE_E8, 13, block_georefine_e8_13b, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
+}
+
+[[host_name("kernel_mul_mv_georefine_e8_14b_f32")]]
+kernel void kernel_mul_mv_georefine_e8_14b_f32(
+        constant ggml_metal_kargs_mul_mv & args,
+        device const char * src0, device const char * src1, device char * dst,
+        uint3 tgpig[[threadgroup_position_in_grid]], ushort tiisg[[thread_index_in_simdgroup]], ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    kernel_mul_mv_georefine_e8_1s_f32_impl<N_R0_GEOREFINE_E8, 14, block_georefine_e8_14b, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
+}
+
+[[host_name("kernel_mul_mv_georefine_e8_12b_2s_f32")]]
+kernel void kernel_mul_mv_georefine_e8_12b_2s_f32(
+        constant ggml_metal_kargs_mul_mv & args,
+        device const char * src0, device const char * src1, device char * dst,
+        uint3 tgpig[[threadgroup_position_in_grid]], ushort tiisg[[thread_index_in_simdgroup]], ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    kernel_mul_mv_georefine_e8_12b_2s_f32_impl<N_R0_GEOREFINE_E8, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
+}
+
 //
 // matrix-vector multiplication
 //
@@ -3665,3 +3817,6 @@ template [[host_name("kernel_mul_mv_id_iq2_s_f32")]]   kernel kernel_mul_mv_id_t
 template [[host_name("kernel_mul_mv_id_iq4_nl_f32")]]  kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_nl_f32_impl <N_R0_IQ4_NL>>>;
 template [[host_name("kernel_mul_mv_id_iq4_xs_f32")]]  kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_xs_f32_impl <N_R0_IQ4_XS>>>;
 template [[host_name("kernel_mul_mv_id_tq2_0_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_tq2_0_f32_impl  <N_R0_TQ2_0>>>;
+template [[host_name("kernel_mul_mv_id_georefine_e8_13b_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_georefine_e8_1s_f32_impl<N_R0_GEOREFINE_E8, 13, block_georefine_e8_13b>>>;
+template [[host_name("kernel_mul_mv_id_georefine_e8_14b_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_georefine_e8_1s_f32_impl<N_R0_GEOREFINE_E8, 14, block_georefine_e8_14b>>>;
+template [[host_name("kernel_mul_mv_id_georefine_e8_12b_2s_f32")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_georefine_e8_12b_2s_f32_impl<N_R0_GEOREFINE_E8>>>;

@@ -589,6 +589,63 @@ void ggml_vec_dot_ptq1_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs,
     *s = sumf;
 }
 
+void ggml_vec_dot_georefine_e8_13b_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(n % QK_GEOREFINE_E8 == 0);
+    assert(nrc == 1);
+    UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
+    const block_georefine_e8_13b * GGML_RESTRICT x = vx;
+    const float * GGML_RESTRICT y = vy;
+    const int nb = n / QK_GEOREFINE_E8;
+    float tmp[QK_GEOREFINE_E8];
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; ++i) {
+        dequantize_row_georefine_e8_13b(&x[i], tmp, QK_GEOREFINE_E8);
+        const float * yp = y + i * QK_GEOREFINE_E8;
+        for (int j = 0; j < QK_GEOREFINE_E8; ++j) {
+            sumf += tmp[j] * yp[j];
+        }
+    }
+    *s = sumf;
+}
+
+void ggml_vec_dot_georefine_e8_14b_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(n % QK_GEOREFINE_E8 == 0);
+    assert(nrc == 1);
+    UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
+    const block_georefine_e8_14b * GGML_RESTRICT x = vx;
+    const float * GGML_RESTRICT y = vy;
+    const int nb = n / QK_GEOREFINE_E8;
+    float tmp[QK_GEOREFINE_E8];
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; ++i) {
+        dequantize_row_georefine_e8_14b(&x[i], tmp, QK_GEOREFINE_E8);
+        const float * yp = y + i * QK_GEOREFINE_E8;
+        for (int j = 0; j < QK_GEOREFINE_E8; ++j) {
+            sumf += tmp[j] * yp[j];
+        }
+    }
+    *s = sumf;
+}
+
+void ggml_vec_dot_georefine_e8_12b_2s_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(n % QK_GEOREFINE_E8 == 0);
+    assert(nrc == 1);
+    UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
+    const block_georefine_e8_12b_2s * GGML_RESTRICT x = vx;
+    const float * GGML_RESTRICT y = vy;
+    const int nb = n / QK_GEOREFINE_E8;
+    float tmp[QK_GEOREFINE_E8];
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; ++i) {
+        dequantize_row_georefine_e8_12b_2s(&x[i], tmp, QK_GEOREFINE_E8);
+        const float * yp = y + i * QK_GEOREFINE_E8;
+        for (int j = 0; j < QK_GEOREFINE_E8; ++j) {
+            sumf += tmp[j] * yp[j];
+        }
+    }
+    *s = sumf;
+}
+
 void ggml_vec_dot_tq1_0_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(nrc == 1);
     UNUSED(nrc);

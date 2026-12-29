@@ -239,6 +239,27 @@ static __global__ void dequantize_block_iq1_m(const void * __restrict__ vx, dst_
 }
 
 template<typename dst_t>
+static __global__ void dequantize_block_georefine_e8_13b(const void * __restrict__ vx, dst_t * __restrict__ yy) {
+    const int64_t i = blockIdx.x;
+
+    dequantize_georefine_e8_13b(vx, i, yy + i*QK_GEOREFINE_E8, threadIdx.x);
+}
+
+template<typename dst_t>
+static __global__ void dequantize_block_georefine_e8_14b(const void * __restrict__ vx, dst_t * __restrict__ yy) {
+    const int64_t i = blockIdx.x;
+
+    dequantize_georefine_e8_14b(vx, i, yy + i*QK_GEOREFINE_E8, threadIdx.x);
+}
+
+template<typename dst_t>
+static __global__ void dequantize_block_georefine_e8_12b_2s(const void * __restrict__ vx, dst_t * __restrict__ yy) {
+    const int64_t i = blockIdx.x;
+
+    dequantize_georefine_e8_12b_2s(vx, i, yy + i*QK_GEOREFINE_E8, threadIdx.x);
+}
+
+template<typename dst_t>
 static __global__ void dequantize_block_iq4_nl(const void * __restrict__ vx, dst_t * __restrict__ yy, int nb32) {
     const int64_t i = blockIdx.x;
 
@@ -403,6 +424,27 @@ template<typename dst_t>
 static void dequantize_row_iq1_m_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
     const int nb = k / QK_K;
     dequantize_block_iq1_m<<<nb, 32, 0, stream>>>(vx, y);
+}
+
+template<typename dst_t>
+static void dequantize_row_georefine_e8_13b_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
+    GGML_ASSERT(k % QK_GEOREFINE_E8 == 0);
+    const int nb = k / QK_GEOREFINE_E8;
+    dequantize_block_georefine_e8_13b<<<nb, 32, 0, stream>>>(vx, y);
+}
+
+template<typename dst_t>
+static void dequantize_row_georefine_e8_14b_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
+    GGML_ASSERT(k % QK_GEOREFINE_E8 == 0);
+    const int nb = k / QK_GEOREFINE_E8;
+    dequantize_block_georefine_e8_14b<<<nb, 32, 0, stream>>>(vx, y);
+}
+
+template<typename dst_t>
+static void dequantize_row_georefine_e8_12b_2s_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
+    GGML_ASSERT(k % QK_GEOREFINE_E8 == 0);
+    const int nb = k / QK_GEOREFINE_E8;
+    dequantize_block_georefine_e8_12b_2s<<<nb, 32, 0, stream>>>(vx, y);
 }
 
 template<typename dst_t>
@@ -578,6 +620,12 @@ to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type) {
             return dequantize_row_mxfp4_cuda;
         case GGML_TYPE_NVFP4:
             return dequantize_row_nvfp4_cuda;
+        case GGML_TYPE_GEOREFINE_E8_13B:
+            return dequantize_row_georefine_e8_13b_cuda;
+        case GGML_TYPE_GEOREFINE_E8_14B:
+            return dequantize_row_georefine_e8_14b_cuda;
+        case GGML_TYPE_GEOREFINE_E8_12B_2S:
+            return dequantize_row_georefine_e8_12b_2s_cuda;
         case GGML_TYPE_F8_E4M3:
             return convert_unary_cont_cuda<ggml_fp8_e4m3_t>;
         case GGML_TYPE_F32:
@@ -640,6 +688,12 @@ to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type) {
             return dequantize_row_mxfp4_cuda;
         case GGML_TYPE_NVFP4:
             return dequantize_row_nvfp4_cuda;
+        case GGML_TYPE_GEOREFINE_E8_13B:
+            return dequantize_row_georefine_e8_13b_cuda;
+        case GGML_TYPE_GEOREFINE_E8_14B:
+            return dequantize_row_georefine_e8_14b_cuda;
+        case GGML_TYPE_GEOREFINE_E8_12B_2S:
+            return dequantize_row_georefine_e8_12b_2s_cuda;
         case GGML_TYPE_F8_E4M3:
             return convert_unary_cont_cuda<ggml_fp8_e4m3_t>;
         case GGML_TYPE_F32:
@@ -699,6 +753,12 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
             return dequantize_row_mxfp4_cuda;
         case GGML_TYPE_NVFP4:
             return dequantize_row_nvfp4_cuda;
+        case GGML_TYPE_GEOREFINE_E8_13B:
+            return dequantize_row_georefine_e8_13b_cuda;
+        case GGML_TYPE_GEOREFINE_E8_14B:
+            return dequantize_row_georefine_e8_14b_cuda;
+        case GGML_TYPE_GEOREFINE_E8_12B_2S:
+            return dequantize_row_georefine_e8_12b_2s_cuda;
         case GGML_TYPE_F8_E4M3:
             return convert_unary_cont_cuda<ggml_fp8_e4m3_t>;
         case GGML_TYPE_F16:

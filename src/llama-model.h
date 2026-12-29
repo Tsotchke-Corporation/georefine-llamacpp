@@ -739,6 +739,7 @@ struct llama_prec_policy {
 struct llama_hadamard_transform {
     ggml_tensor * rot;
     ggml_tensor * signs; // nullptr for identity sign mode
+    ggml_tensor * rot_outer = nullptr; // optional outer Paley Hadamard^T for Kronecker (H_outer (x) H_inner)
 
     // if perm_rep > 1, permute the input from tiled head order [hd, nk, rep] to grouped order [hd, rep, nk] before signs and rotation
     int64_t perm_hd  = 0;
@@ -789,6 +790,7 @@ struct llama_hadamard {
     // names and sign data come from the GGUF metadata in load_hparams, the transforms are made in load_tensors
     std::unordered_map<std::string, uint32_t> weight_blocks;
     std::unordered_map<std::string, uint32_t> inverse_blocks;
+    std::vector<std::string> kronecker_weights;
 
     std::map<uint32_t, std::vector<int32_t>> sign_data;
 

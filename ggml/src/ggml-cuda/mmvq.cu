@@ -33,6 +33,9 @@ static constexpr __host__ __device__ bool mmvq_should_prefetch(ggml_type type) {
         case GGML_TYPE_IQ1_M:
         case GGML_TYPE_IQ4_NL:
         case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_GEOREFINE_E8_13B:
+        case GGML_TYPE_GEOREFINE_E8_14B:
+        case GGML_TYPE_GEOREFINE_E8_12B_2S:
             return true;
         default:
             return false;
@@ -67,6 +70,9 @@ static constexpr __device__ vec_dot_q_cuda_t get_vec_dot_q_cuda(ggml_type type) 
         case GGML_TYPE_IQ4_NL:  return vec_dot_iq4_nl_q8_1;
         case GGML_TYPE_IQ4_XS:  return vec_dot_iq4_xs_q8_1;
         case GGML_TYPE_IQ3_S:   return vec_dot_iq3_s_q8_1;
+        case GGML_TYPE_GEOREFINE_E8_13B:    return vec_dot_georefine_e8_13b_q8_1;
+        case GGML_TYPE_GEOREFINE_E8_14B:    return vec_dot_georefine_e8_14b_q8_1;
+        case GGML_TYPE_GEOREFINE_E8_12B_2S: return vec_dot_georefine_e8_12b_2s_q8_1;
         default:                return nullptr;
     }
 }
@@ -94,6 +100,9 @@ static constexpr __host__ __device__ int get_vdr_mmvq(ggml_type type) {
         case GGML_TYPE_IQ3_S:   return VDR_IQ3_S_Q8_1_MMVQ;
         case GGML_TYPE_IQ4_NL:  return VDR_IQ4_NL_Q8_1_MMVQ;
         case GGML_TYPE_IQ4_XS:  return VDR_IQ4_XS_Q8_1_MMVQ;
+        case GGML_TYPE_GEOREFINE_E8_13B:    return VDR_GEOREFINE_E8_13B_Q8_1_MMVQ;
+        case GGML_TYPE_GEOREFINE_E8_14B:    return VDR_GEOREFINE_E8_14B_Q8_1_MMVQ;
+        case GGML_TYPE_GEOREFINE_E8_12B_2S: return VDR_GEOREFINE_E8_12B_2S_Q8_1_MMVQ;
         default:                return 1;
     }
 }
@@ -676,6 +685,8 @@ static constexpr __host__ __device__ bool mmvq_two_rows_ncols1(ggml_type type) {
         case GGML_TYPE_Q3_K:
         case GGML_TYPE_IQ1_S:
         case GGML_TYPE_IQ1_M:
+        case GGML_TYPE_GEOREFINE_E8_13B:
+        case GGML_TYPE_GEOREFINE_E8_14B:
             return true;
         default:
             return false;
@@ -1653,6 +1664,24 @@ static void mul_mat_vec_q_switch_type(
             break;
         case GGML_TYPE_IQ3_S:
             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_IQ3_S>
+                (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
+        case GGML_TYPE_GEOREFINE_E8_13B:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_GEOREFINE_E8_13B>
+                (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
+        case GGML_TYPE_GEOREFINE_E8_14B:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_GEOREFINE_E8_14B>
+                (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
+        case GGML_TYPE_GEOREFINE_E8_12B_2S:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_GEOREFINE_E8_12B_2S>
                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
                  nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);

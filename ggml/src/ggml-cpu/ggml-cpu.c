@@ -425,6 +425,24 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .vec_dot_type             = GGML_TYPE_Q8_0,
         .nrows                    = 1,
     },
+    [GGML_TYPE_GEOREFINE_E8_13B] = {
+        .from_float               = NULL,
+        .vec_dot                  = ggml_vec_dot_georefine_e8_13b_f32,
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_GEOREFINE_E8_14B] = {
+        .from_float               = NULL,
+        .vec_dot                  = ggml_vec_dot_georefine_e8_14b_f32,
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_GEOREFINE_E8_12B_2S] = {
+        .from_float               = NULL,
+        .vec_dot                  = ggml_vec_dot_georefine_e8_12b_2s_f32,
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
     [GGML_TYPE_I32] = {
         .from_float               = (ggml_from_float_t) ggml_cpu_fp32_to_i32,
     },
