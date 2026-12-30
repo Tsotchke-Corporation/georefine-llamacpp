@@ -80,6 +80,8 @@ hf download Tsotchke-Corporation/Selenite-Qwen3.8-27B-Focal-GGUF \
 | **Apple M2 Ultra** | Metal FWHT + tuned `mul_mv` (`62451f993`) | **160.77 ± 1.95** | **10.62 ± 0.35** | Reported on commit `62451f993` (**updated bench log pending upload**) |
 | **NVIDIA RTX PRO 6000 Blackwell** | CUDA (`-ngl 99 -fa 1`) | **2,591.96 ± 26.56** | **73.35 ± 1.42** | Base-only run (**bench log pending upload**); `12/12` synthetic E8 parity PASS under `rel_l2 < 1e-2` (`max 3.71e-3`; Metal checked-in test uses `< 1e-3`) |
 
+*Notes:* Metal `llama-bench` ran against a separate arm64 export differing from the Hub LFS base by 1–2 ULPs in `ssm_a` (`max_abs = 1.53e-5`). Tuned Metal (`62451f993`) and CUDA bench logs remain pending upload.
+
 ### Parity Tests & Exporters
 ```bash
 # Run Metal vs CPU numerical parity suites (checked-in threshold: rel_l2 < 1e-3)
