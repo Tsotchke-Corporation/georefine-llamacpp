@@ -455,3 +455,13 @@ if (TARGET gguf-model-data)
     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
     target_compile_definitions(test-export-graph-ops PRIVATE LLAMA_HF_FETCH)
 endif()
+
+if (GGML_METAL)
+    add_executable(test_georefine_e8_parity ${CMAKE_SOURCE_DIR}/test_georefine_e8_parity.cpp)
+    target_compile_features(test_georefine_e8_parity PRIVATE cxx_std_17)
+    target_link_libraries(test_georefine_e8_parity PRIVATE ggml)
+
+    add_executable(test_georefine_bw16_parity ${CMAKE_SOURCE_DIR}/test_georefine_bw16_parity.cpp)
+    target_compile_features(test_georefine_bw16_parity PRIVATE cxx_std_17)
+    target_link_libraries(test_georefine_bw16_parity PRIVATE ggml)
+endif()

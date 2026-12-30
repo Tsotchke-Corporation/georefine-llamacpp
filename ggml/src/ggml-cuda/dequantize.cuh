@@ -4,6 +4,7 @@
 #include "common-float.cuh"
 #include "convert.cuh"
 #include "georefine-e8.cuh"
+#include "georefine-bw16.cuh"
 
 typedef void (*dequantize_kernel_t)(const void * vx, const int64_t ib, const int iqs, float2 & v);
 
@@ -503,4 +504,20 @@ static __device__ __forceinline__ void dequantize_georefine_e8_12b_2s(const void
         y[j + 0] = ggml_cuda_cast<dst_t>(d1 * (float)(int8_t)((qa.x >> (8 * j)) & 0xFF) + d2 * (float)(int8_t)((qb.x >> (8 * j)) & 0xFF));
         y[j + 4] = ggml_cuda_cast<dst_t>(d1 * (float)(int8_t)((qa.y >> (8 * j)) & 0xFF) + d2 * (float)(int8_t)((qb.y >> (8 * j)) & 0xFF));
     }
+}
+
+static __device__ __forceinline__ void dequantize_georefine_bw16(const void * vx, const int64_t ib, const int iqs, float2 & v) {
+    const block_georefine_bw16 * x = (const block_georefine_bw16 *) vx;
+    const float d = __half2float(x[ib].d);
+
+    const int sb = iqs >> 4;
+    const int j0 = iqs & 15;
+    const int j1 = j0 + 1;
+    const uint8_t * qs_sb = x[ib].qs + sb * 12;
+    const uint16_t mask = georefine_bw16_rm14_cuda[x[ib].cid[sb] & 31u];
+
+    const int q0 = georefine_bw16_extract_q(qs_sb, j0);
+    const int q1 = georefine_bw16_extract_q(qs_sb, j1);
+    v.x = d * (float)(2 * q0 - 64 + (int)((mask >> j0) & 1u));
+    v.y = d * (float)(2 * q1 - 64 + (int)((mask >> j1) & 1u));
 }

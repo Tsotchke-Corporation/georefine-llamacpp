@@ -3711,6 +3711,98 @@ kernel void kernel_mul_mv_georefine_e8_12b_2s_f32(
     kernel_mul_mv_georefine_e8_12b_2s_f32_impl<N_R0_GEOREFINE_E8, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
 }
 
+template<int nr0, typename args_t>
+void kernel_mul_mv_georefine_bw16_f32_impl(
+        args_t args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem,
+        uint3  tgpig,
+        ushort tiisg,
+        ushort sgitg) {
+    (void) shmem;
+    const short NSG = FC_mul_mv_nsg;
+    const int nb = args.ne00 / QK_GEOREFINE_BW16;
+    const int r0 = tgpig.x;
+    const int r1 = tgpig.y;
+    const int im = tgpig.z;
+    const int first_row = (r0 * NSG + sgitg) * nr0;
+
+    const uint i12 = im % FC_mul_mv_ne12;
+    const uint i13 = im / FC_mul_mv_ne12;
+    const uint64_t offset1 = r1 * args.nb11 + i12 * args.nb12 + i13 * args.nb13;
+    device const float4 * yb4 = (device const float4 *) (src1 + offset1);
+
+    const uint64_t base_off0 = (i12 / FC_mul_mv_r2) * args.nb02 + (i13 / FC_mul_mv_r3) * args.nb03;
+    device const char * row_base = src0 + base_off0;
+
+    float sumf[nr0] = { 0.f };
+    const short blk = tiisg >> 2;  // 0..7 (8 blocks of 64 weights = 512 weights per SIMD iteration)
+    const short sb  = tiisg & 3;   // 0..3 (4 x 16D Lambda_16 sub-blocks per block)
+    const short q_off = sb * 12;
+
+    for (int ib = blk; ib < nb; ib += 8) {
+        device const float4 * yptr = yb4 + ib * 16 + sb * 4;
+        const half4 hy0 = half4(yptr[0]);
+        const half4 hy1 = half4(yptr[1]);
+        const half4 hy2 = half4(yptr[2]);
+        const half4 hy3 = half4(yptr[3]);
+
+        for (short row = 0; row < nr0; ++row) {
+            const int r = min(first_row + row, args.ne01 - 1);
+            device const block_georefine_bw16 & xb = ((device const block_georefine_bw16 *) (row_base + (uint64_t) r * args.nb01))[ib];
+            const uint w0 = georefine_load_u32_unaligned(xb.qs + q_off + 0);
+            const uint w1 = georefine_load_u32_unaligned(xb.qs + q_off + 4);
+            const uint w2 = georefine_load_u32_unaligned(xb.qs + q_off + 8);
+            const ushort mask = k_georefine_bw16_rm14_masks[xb.cid[sb] & 31u];
+
+            const half4 v0 = half4(
+                half(2 * (int)( w0        & 0x3Fu) - 64 + (int)((mask >>  0) & 1u)),
+                half(2 * (int)((w0 >>  6) & 0x3Fu) - 64 + (int)((mask >>  1) & 1u)),
+                half(2 * (int)((w0 >> 12) & 0x3Fu) - 64 + (int)((mask >>  2) & 1u)),
+                half(2 * (int)((w0 >> 18) & 0x3Fu) - 64 + (int)((mask >>  3) & 1u))
+            );
+            const half4 v1 = half4(
+                half(2 * (int)((w0 >> 24) & 0x3Fu) - 64 + (int)((mask >>  4) & 1u)),
+                half(2 * (int)(((w0 >> 30) & 0x03u) | ((w1 & 0x0Fu) << 2)) - 64 + (int)((mask >>  5) & 1u)),
+                half(2 * (int)((w1 >>  4) & 0x3Fu) - 64 + (int)((mask >>  6) & 1u)),
+                half(2 * (int)((w1 >> 10) & 0x3Fu) - 64 + (int)((mask >>  7) & 1u))
+            );
+            const half4 v2 = half4(
+                half(2 * (int)((w1 >> 16) & 0x3Fu) - 64 + (int)((mask >>  8) & 1u)),
+                half(2 * (int)((w1 >> 22) & 0x3Fu) - 64 + (int)((mask >>  9) & 1u)),
+                half(2 * (int)(((w1 >> 28) & 0x0Fu) | ((w2 & 0x03u) << 4)) - 64 + (int)((mask >> 10) & 1u)),
+                half(2 * (int)((w2 >>  2) & 0x3Fu) - 64 + (int)((mask >> 11) & 1u))
+            );
+            const half4 v3 = half4(
+                half(2 * (int)((w2 >>  8) & 0x3Fu) - 64 + (int)((mask >> 12) & 1u)),
+                half(2 * (int)((w2 >> 14) & 0x3Fu) - 64 + (int)((mask >> 13) & 1u)),
+                half(2 * (int)((w2 >> 20) & 0x3Fu) - 64 + (int)((mask >> 14) & 1u)),
+                half(2 * (int)((w2 >> 26) & 0x3Fu) - 64 + (int)((mask >> 15) & 1u))
+            );
+            const float acc = (float) dot(v0, hy0) + (float) dot(v1, hy1) + (float) dot(v2, hy2) + (float) dot(v3, hy3);
+            sumf[row] += (float) xb.d * acc;
+        }
+    }
+
+    device float * dst_f32 = (device float *) dst + (uint64_t)im * args.ne0 * args.ne1 + (uint64_t)r1 * args.ne0;
+    for (short row = 0; row < nr0; ++row) {
+        const float tot = simd_sum(sumf[row]);
+        if (tiisg == 0 && first_row + row < args.ne01) {
+            dst_f32[first_row + row] = tot;
+        }
+    }
+}
+
+[[host_name("kernel_mul_mv_georefine_bw16_f32")]]
+kernel void kernel_mul_mv_georefine_bw16_f32(
+        constant ggml_metal_kargs_mul_mv & args,
+        device const char * src0, device const char * src1, device char * dst,
+        uint3 tgpig[[threadgroup_position_in_grid]], ushort tiisg[[thread_index_in_simdgroup]], ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    kernel_mul_mv_georefine_bw16_f32_impl<N_R0_GEOREFINE_BW16, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
+}
+
 //
 // matrix-vector multiplication
 //
@@ -3888,3 +3980,4 @@ template [[host_name("kernel_mul_mv_id_tq2_0_f32")]]   kernel kernel_mul_mv_id_t
 template [[host_name("kernel_mul_mv_id_georefine_e8_13b_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_georefine_e8_1s_f32_impl<N_R0_GEOREFINE_E8, 13, block_georefine_e8_13b>>>;
 template [[host_name("kernel_mul_mv_id_georefine_e8_14b_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_georefine_e8_1s_f32_impl<N_R0_GEOREFINE_E8, 14, block_georefine_e8_14b>>>;
 template [[host_name("kernel_mul_mv_id_georefine_e8_12b_2s_f32")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_georefine_e8_12b_2s_f32_impl<N_R0_GEOREFINE_E8>>>;
+template [[host_name("kernel_mul_mv_id_georefine_bw16_f32")]]      kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_georefine_bw16_f32_impl<N_R0_GEOREFINE_BW16>>>;

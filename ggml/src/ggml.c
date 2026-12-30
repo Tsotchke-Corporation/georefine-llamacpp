@@ -974,6 +974,14 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_georefine_e8_12b_2s,
         .from_float_ref           = NULL,
     },
+    [GGML_TYPE_GEOREFINE_BW16] = {
+        .type_name                = "georefine_bw16",
+        .blck_size                = QK_GEOREFINE_BW16,
+        .type_size                = sizeof(block_georefine_bw16),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_georefine_bw16,
+        .from_float_ref           = NULL,
+    },
     [36] = { // GGML_TYPE_IQ4_NL_4_4
         .type_name                = "TYPE_IQ4_NL_4_4 REMOVED, use IQ4_NL with runtime repacking",
         .blck_size                = 0,

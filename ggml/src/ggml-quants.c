@@ -2716,6 +2716,57 @@ void dequantize_row_georefine_e8_12b_2s(const block_georefine_e8_12b_2s * GGML_R
     }
 }
 
+static const uint16_t k_georefine_bw16_rm14_masks[32] = {
+    0x0000u, 0xAAAAu, 0xCCCCu, 0x6666u, 0xF0F0u, 0x5A5Au, 0x3C3Cu, 0x9696u,
+    0xFF00u, 0x55AAu, 0x33CCu, 0x9966u, 0x0FF0u, 0xA55Au, 0xC33Cu, 0x6996u,
+    0xFFFFu, 0x5555u, 0x3333u, 0x9999u, 0x0F0Fu, 0xA5A5u, 0xC3C3u, 0x6969u,
+    0x00FFu, 0xAA55u, 0xCC33u, 0x6699u, 0xF00Fu, 0x5AA5u, 0x3CC3u, 0x9669u,
+};
+
+static inline uint32_t georefine_bw16_read_u32_le(const uint8_t * p) {
+    return (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24);
+}
+
+void dequantize_row_georefine_bw16(const block_georefine_bw16 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_GEOREFINE_BW16 == 0);
+    const int64_t nb = k / QK_GEOREFINE_BW16;
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        float * out_blk = y + i * QK_GEOREFINE_BW16;
+        for (int sb = 0; sb < 4; ++sb) {
+            const uint8_t * p = x[i].qs + sb * 12;
+            const uint32_t w0 = georefine_bw16_read_u32_le(p + 0);
+            const uint32_t w1 = georefine_bw16_read_u32_le(p + 4);
+            const uint32_t w2 = georefine_bw16_read_u32_le(p + 8);
+            const uint16_t mask = k_georefine_bw16_rm14_masks[x[i].cid[sb] & 31u];
+
+            int q[16];
+            q[ 0] = (int)( w0        & 0x3Fu) - 32;
+            q[ 1] = (int)((w0 >>  6) & 0x3Fu) - 32;
+            q[ 2] = (int)((w0 >> 12) & 0x3Fu) - 32;
+            q[ 3] = (int)((w0 >> 18) & 0x3Fu) - 32;
+            q[ 4] = (int)((w0 >> 24) & 0x3Fu) - 32;
+            q[ 5] = (int)(((w0 >> 30) & 0x03u) | ((w1 & 0x0Fu) << 2)) - 32;
+            q[ 6] = (int)((w1 >>  4) & 0x3Fu) - 32;
+            q[ 7] = (int)((w1 >> 10) & 0x3Fu) - 32;
+            q[ 8] = (int)((w1 >> 16) & 0x3Fu) - 32;
+            q[ 9] = (int)((w1 >> 22) & 0x3Fu) - 32;
+            q[10] = (int)(((w1 >> 28) & 0x0Fu) | ((w2 & 0x03u) << 4)) - 32;
+            q[11] = (int)((w2 >>  2) & 0x3Fu) - 32;
+            q[12] = (int)((w2 >>  8) & 0x3Fu) - 32;
+            q[13] = (int)((w2 >> 14) & 0x3Fu) - 32;
+            q[14] = (int)((w2 >> 20) & 0x3Fu) - 32;
+            q[15] = (int)((w2 >> 26) & 0x3Fu) - 32;
+
+            float * out = out_blk + sb * 16;
+            for (int j = 0; j < 16; ++j) {
+                const int parity = (int)((mask >> j) & 1u);
+                out[j] = d * (float)(2 * q[j] + parity);
+            }
+        }
+    }
+}
+
 // ====================== "True" 2-bit (de)-quantization
 
 void dequantize_row_iq2_xxs(const block_iq2_xxs * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
@@ -5946,6 +5997,10 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
                         return false;
                     }
                 }
+            } break;
+        case GGML_TYPE_GEOREFINE_BW16:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_georefine_bw16, data, nb);
             } break;
         case GGML_TYPE_IQ1_S:
             {

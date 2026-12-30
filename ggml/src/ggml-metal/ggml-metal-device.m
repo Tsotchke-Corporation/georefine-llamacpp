@@ -1634,6 +1634,7 @@ static bool ggml_metal_supports_cpy_type(enum ggml_type tsrc, enum ggml_type tds
         case GGML_TYPE_GEOREFINE_E8_13B:
         case GGML_TYPE_GEOREFINE_E8_14B:
         case GGML_TYPE_GEOREFINE_E8_12B_2S:
+        case GGML_TYPE_GEOREFINE_BW16:
         case GGML_TYPE_NVFP4:
             switch (tdst) {
                 case GGML_TYPE_F32:

@@ -924,3 +924,43 @@ void dequantize_georefine_e8_12b_2s(device const block_georefine_e8_12b_2s * xb,
     georefine_decode_vec8_pair(c21, 12, d2, reg_f[2], reg_f[3], true);
     reg = (type4x4) reg_f;
 }
+
+constant ushort k_georefine_bw16_rm14_masks[32] = {
+    0x0000u, 0xAAAAu, 0xCCCCu, 0x6666u, 0xF0F0u, 0x5A5Au, 0x3C3Cu, 0x9696u,
+    0xFF00u, 0x55AAu, 0x33CCu, 0x9966u, 0x0FF0u, 0xA55Au, 0xC33Cu, 0x6996u,
+    0xFFFFu, 0x5555u, 0x3333u, 0x9999u, 0x0F0Fu, 0xA5A5u, 0xC3C3u, 0x6969u,
+    0x00FFu, 0xAA55u, 0xCC33u, 0x6699u, 0xF00Fu, 0x5AA5u, 0x3CC3u, 0x9669u,
+};
+
+template <typename type4x4>
+void dequantize_georefine_bw16(device const block_georefine_bw16 * xb, short il, thread type4x4 & reg) {
+    const float d = (float) xb->d;
+    device const uint8_t * p = xb->qs + il * 12;
+    const uint w0 = georefine_read_u32_le(p + 0);
+    const uint w1 = georefine_read_u32_le(p + 4);
+    const uint w2 = georefine_read_u32_le(p + 8);
+    const ushort mask = k_georefine_bw16_rm14_masks[xb->cid[il] & 31u];
+
+    float4x4 reg_f;
+    reg_f[0][0] = d * (float)(2 * (int)( w0        & 0x3Fu) - 64 + (int)((mask >>  0) & 1u));
+    reg_f[0][1] = d * (float)(2 * (int)((w0 >>  6) & 0x3Fu) - 64 + (int)((mask >>  1) & 1u));
+    reg_f[0][2] = d * (float)(2 * (int)((w0 >> 12) & 0x3Fu) - 64 + (int)((mask >>  2) & 1u));
+    reg_f[0][3] = d * (float)(2 * (int)((w0 >> 18) & 0x3Fu) - 64 + (int)((mask >>  3) & 1u));
+
+    reg_f[1][0] = d * (float)(2 * (int)((w0 >> 24) & 0x3Fu) - 64 + (int)((mask >>  4) & 1u));
+    reg_f[1][1] = d * (float)(2 * (int)(((w0 >> 30) & 0x03u) | ((w1 & 0x0Fu) << 2)) - 64 + (int)((mask >>  5) & 1u));
+    reg_f[1][2] = d * (float)(2 * (int)((w1 >>  4) & 0x3Fu) - 64 + (int)((mask >>  6) & 1u));
+    reg_f[1][3] = d * (float)(2 * (int)((w1 >> 10) & 0x3Fu) - 64 + (int)((mask >>  7) & 1u));
+
+    reg_f[2][0] = d * (float)(2 * (int)((w1 >> 16) & 0x3Fu) - 64 + (int)((mask >>  8) & 1u));
+    reg_f[2][1] = d * (float)(2 * (int)((w1 >> 22) & 0x3Fu) - 64 + (int)((mask >>  9) & 1u));
+    reg_f[2][2] = d * (float)(2 * (int)(((w1 >> 28) & 0x0Fu) | ((w2 & 0x03u) << 4)) - 64 + (int)((mask >> 10) & 1u));
+    reg_f[2][3] = d * (float)(2 * (int)((w2 >>  2) & 0x3Fu) - 64 + (int)((mask >> 11) & 1u));
+
+    reg_f[3][0] = d * (float)(2 * (int)((w2 >>  8) & 0x3Fu) - 64 + (int)((mask >> 12) & 1u));
+    reg_f[3][1] = d * (float)(2 * (int)((w2 >> 14) & 0x3Fu) - 64 + (int)((mask >> 13) & 1u));
+    reg_f[3][2] = d * (float)(2 * (int)((w2 >> 20) & 0x3Fu) - 64 + (int)((mask >> 14) & 1u));
+    reg_f[3][3] = d * (float)(2 * (int)((w2 >> 26) & 0x3Fu) - 64 + (int)((mask >> 15) & 1u));
+
+    reg = (type4x4) reg_f;
+}

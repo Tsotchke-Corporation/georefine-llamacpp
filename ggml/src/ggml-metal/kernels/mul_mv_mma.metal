@@ -775,5 +775,6 @@ MUL_MV_MMA_GEN("tq2_0",   block_tq2_0,   QK_NL, dequantize_tq2_0)
 MUL_MV_MMA_GEN("georefine_e8_13b",    block_georefine_e8_13b,    QK_NL, dequantize_georefine_e8_13b)
 MUL_MV_MMA_GEN("georefine_e8_14b",    block_georefine_e8_14b,    QK_NL, dequantize_georefine_e8_14b)
 MUL_MV_MMA_GEN("georefine_e8_12b_2s", block_georefine_e8_12b_2s, QK_NL, dequantize_georefine_e8_12b_2s)
+MUL_MV_MMA_GEN("georefine_bw16",      block_georefine_bw16,      4,     dequantize_georefine_bw16)
 
 #undef MUL_MV_MMA_GEN

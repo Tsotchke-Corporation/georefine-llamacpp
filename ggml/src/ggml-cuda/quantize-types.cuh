@@ -220,6 +220,14 @@ struct ggml_cuda_type_traits<GGML_TYPE_GEOREFINE_E8_12B_2S> {
     static constexpr int bs = sizeof(block_georefine_e8_12b_2s);
 };
 
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_GEOREFINE_BW16> {
+    static constexpr int qk = QK_GEOREFINE_BW16;
+    static constexpr int qr = 1;
+    static constexpr int qi = QK_GEOREFINE_BW16 / 32;
+    static constexpr int bs = sizeof(block_georefine_bw16);
+};
+
 enum mmq_q8_1_ds_layout {
     MMQ_Q8_1_DS_LAYOUT_D4,
     MMQ_Q8_1_DS_LAYOUT_DS4,

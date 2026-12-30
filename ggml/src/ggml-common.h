@@ -325,6 +325,19 @@ typedef struct {
 } block_georefine_e8_12b_2s;
 static_assert(sizeof(block_georefine_e8_12b_2s) == 2 * sizeof(ggml_half) + 96, "wrong georefine_e8_12b_2s block size/padding");
 
+// GeoRefine Facet Barnes-Wall Lambda_16 GSR-64 block (4 x 16D Lambda_16 sub-blocks = 64 weights per block)
+// 6.75 bpw: 54 B / 64 weights
+//   w[16*s + j] = d * (2 * z[16*s + j] + ((RM14[cid[s] & 31] >> j) & 1))
+// where z = q - 32 in [-32..+31], q in [0..63] packed as 3 little-endian uint32_t words (12 B) per 16D sub-block.
+#define QK_GEOREFINE_BW16 64
+
+typedef struct {
+    ggml_half d;       // group scale
+    uint8_t   cid[4];  // RM(1,4) codeword index (0..31) for each 16D sub-block
+    uint8_t   qs[48];  // 4 x 12 B (3 x uint32_t LE) packing 16 x 6-bit biased codes per sub-block
+} block_georefine_bw16;
+static_assert(sizeof(block_georefine_bw16) == sizeof(ggml_half) + 4 + 48, "wrong georefine_bw16 block size/padding");
+
 //
 // Super-block quantization structures
 //
