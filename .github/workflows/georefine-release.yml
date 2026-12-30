@@ -3,8 +3,6 @@ name: GeoRefine Build & Parity
 on:
   workflow_dispatch:
   push:
-    branches:
-      - feat/georefine-focal-e8
     tags:
       - "georefine-v*"
 
@@ -36,7 +34,9 @@ jobs:
         run: |
           mkdir -p dist/georefine-llamacpp-macos-arm64
           cp build-metal/bin/llama-cli build-metal/bin/llama-server build-metal/bin/llama-bench dist/georefine-llamacpp-macos-arm64/
-          cp build-metal/bin/*.dylib dist/georefine-llamacpp-macos-arm64/ 2>/dev/null || true
+          if ls build-metal/bin/*.dylib >/dev/null 2>&1; then
+            cp build-metal/bin/*.dylib dist/georefine-llamacpp-macos-arm64/
+          fi
           tar -czf georefine-llamacpp-macos-arm64.tar.gz -C dist georefine-llamacpp-macos-arm64
 
       - name: Upload macOS Artifact
@@ -67,7 +67,9 @@ jobs:
         run: |
           mkdir -p dist/georefine-llamacpp-linux-x64-cpu
           cp build-cpu/bin/llama-cli build-cpu/bin/llama-server build-cpu/bin/llama-bench dist/georefine-llamacpp-linux-x64-cpu/
-          cp build-cpu/bin/*.so* dist/georefine-llamacpp-linux-x64-cpu/ 2>/dev/null || true
+          if ls build-cpu/bin/*.so* >/dev/null 2>&1; then
+            cp build-cpu/bin/*.so* dist/georefine-llamacpp-linux-x64-cpu/
+          fi
           tar -czf georefine-llamacpp-linux-x64-cpu.tar.gz -C dist georefine-llamacpp-linux-x64-cpu
 
       - name: Upload Linux CPU Artifact
