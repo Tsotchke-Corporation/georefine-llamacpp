@@ -1,0 +1,77 @@
+name: GeoRefine Build & Parity
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - feat/georefine-focal-e8
+    tags:
+      - "georefine-v*"
+
+jobs:
+  macos-arm64-metal:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Ninja
+        run: brew install ninja
+
+      - name: Configure & Build (Apple Metal)
+        run: |
+          cmake -B build-metal -G Ninja \
+            -DGGML_METAL=ON \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-metal \
+            --target llama-cli llama-server llama-bench test_georefine_e8_parity test_georefine_bw16_parity \
+            -j
+
+      - name: Run GeoRefine Metal Parity Tests
+        run: |
+          ./build-metal/bin/test_georefine_e8_parity
+          ./build-metal/bin/test_georefine_bw16_parity
+
+      - name: Package macOS Metal Binaries
+        run: |
+          mkdir -p dist/georefine-llamacpp-macos-arm64
+          cp build-metal/bin/llama-cli build-metal/bin/llama-server build-metal/bin/llama-bench dist/georefine-llamacpp-macos-arm64/
+          cp build-metal/bin/*.dylib dist/georefine-llamacpp-macos-arm64/ 2>/dev/null || true
+          tar -czf georefine-llamacpp-macos-arm64.tar.gz -C dist georefine-llamacpp-macos-arm64
+
+      - name: Upload macOS Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: georefine-llamacpp-macos-arm64
+          path: georefine-llamacpp-macos-arm64.tar.gz
+
+  linux-x64-cpu:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Build Tools
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: Configure & Build (Linux x64 CPU)
+        run: |
+          cmake -B build-cpu -G Ninja \
+            -DGGML_NATIVE=OFF \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-cpu \
+            --target llama-cli llama-server llama-bench \
+            -j
+
+      - name: Package Linux CPU Binaries
+        run: |
+          mkdir -p dist/georefine-llamacpp-linux-x64-cpu
+          cp build-cpu/bin/llama-cli build-cpu/bin/llama-server build-cpu/bin/llama-bench dist/georefine-llamacpp-linux-x64-cpu/
+          cp build-cpu/bin/*.so* dist/georefine-llamacpp-linux-x64-cpu/ 2>/dev/null || true
+          tar -czf georefine-llamacpp-linux-x64-cpu.tar.gz -C dist georefine-llamacpp-linux-x64-cpu
+
+      - name: Upload Linux CPU Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: georefine-llamacpp-linux-x64-cpu
+          path: georefine-llamacpp-linux-x64-cpu.tar.gz

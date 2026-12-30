@@ -1,3 +1,70 @@
+# georefine-llamacpp
+
+> **Tsotchke Corporation's native `llama.cpp` fork** for **GeoRefine / Selenite** lattice-quantized GGUF models across **NVIDIA CUDA**, **Apple Metal**, and **CPU** — based on upstream `ggml-org/llama.cpp` (`v1.2.0` / `b13368`).
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
+[![GeoRefine](https://img.shields.io/badge/GeoRefine-Tsotchke%20Corporation-0ea5e9)](https://github.com/Tsotchke-Corporation/GeoRefine)
+[![Hugging Face](https://img.shields.io/badge/Hugging%20Face-Selenite%20Models-fbbf24)](https://huggingface.co/Tsotchke-Corporation)
+
+## What This Fork Adds
+
+| GGML Type | ID | Compression Tier | Layout | Backends | Parity Status |
+| :--- | :---: | :--- | :--- | :--- | :--- |
+| `GEOREFINE_E8_12` / `_13` / `_14` | `144`–`146` | **Selenite-Focal** (sub-8 GiB VLM) | Packed E8 lattice blocks + Kronecker Hadamard | CPU, Apple Metal, CUDA | **12/12 Metal vs CPU PASS**; CUDA verified end-to-end |
+| `GEOREFINE_BW16` | `147` | **Selenite-Facet** (dense & MoE) | `QK=64`, `54 B` (`6.75 bpw`) | CPU, Apple Metal, CUDA DP4A | **16/16 Metal vs CPU PASS** (`rel_l2 <= 4.02e-4`); CUDA compile pending |
+
+## Quick Build (60 Seconds)
+
+### Apple Silicon (Metal)
+```bash
+git clone https://github.com/Tsotchke-Corporation/georefine-llamacpp.git
+cd georefine-llamacpp
+cmake -B build-metal -G Ninja -DGGML_METAL=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build-metal --target llama-cli llama-server llama-bench test_georefine_e8_parity test_georefine_bw16_parity -j
+```
+
+### NVIDIA GPU (CUDA)
+```bash
+git clone https://github.com/Tsotchke-Corporation/georefine-llamacpp.git
+cd georefine-llamacpp
+cmake -B build-cuda -G Ninja -DGGML_CUDA=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build-cuda --target llama-cli llama-server llama-bench -j
+```
+
+## Run Selenite-Qwen3.8-27B-Focal (GGUF + Bit-Exact BF16 Vision)
+
+Download [`Tsotchke-Corporation/Selenite-Qwen3.8-27B-Focal-GGUF`](https://huggingface.co/Tsotchke-Corporation/Selenite-Qwen3.8-27B-Focal-GGUF) (`7.63 GiB` GGUF + `883 MiB` bit-exact BF16 `mmproj`):
+
+```bash
+# OpenAI-compatible server with vision + Stage-3M LoRA
+./build-metal/bin/llama-server \
+  -m Selenite-Qwen3.8-27B-Focal.gguf \
+  --mmproj Selenite-Qwen3.8-27B-Focal-mmproj-bf16.gguf \
+  --lora selenite-focal-stage3m-lora.gguf \
+  -ngl 99 -c 32768 --port 8080
+```
+
+### Measured Throughput (`Selenite-Qwen3.8-27B-Focal.gguf`, `llama-bench`)
+
+| Hardware | Backend | `pp512` (tok/s) | `tg128` (tok/s) |
+| :--- | :--- | :---: | :---: |
+| **NVIDIA RTX PRO 6000 Blackwell** | CUDA | **2,591.96** | **73.35** |
+| **Apple M2 Ultra** | Metal (FWHT + tuned `mul_mv`) | **160.77** | **10.62** |
+
+### Parity Tests & Exporters
+```bash
+# Run Metal vs CPU numerical parity suites
+./build-metal/bin/test_georefine_e8_parity
+./build-metal/bin/test_georefine_bw16_parity
+
+# Self-test Selenite-Facet BW16 dense + MoE exporter
+python3 tools/export_selenite_facet_gguf.py --self-test
+```
+
+For production multi-user serving with MTP-1 speculative decoding on stock `vLLM 0.35.0`, see [`georefine-runtime` on PyPI](https://pypi.org/project/georefine-runtime/) and [`Tsotchke-Corporation/Selenite-Qwen3.8-27B-Focal`](https://huggingface.co/Tsotchke-Corporation/Selenite-Qwen3.8-27B-Focal).
+
+---
+
 # llama.cpp
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
