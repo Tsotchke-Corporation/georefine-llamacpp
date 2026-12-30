@@ -1872,7 +1872,7 @@ ggml_tensor * llm_graph_context::build_hadamard_input(
         const int64_t ne1 = x->ne[1], ne2 = x->ne[2], ne3 = x->ne[3];
         x = ggml_is_contiguous(x) ? x : ggml_cont(ctx0, x);
         x = ggml_reshape_3d(ctx0, x, mi, mo, ne1 * ne2 * ne3);
-        x = ggml_mul_mat(ctx0, t.rot, x);                             // [mi, mo, B]
+        x = llama_mul_mat_hadamard(ctx0, x, t.rot);                   // [mi, mo, B]
         x = ggml_cont(ctx0, ggml_permute(ctx0, x, 1, 0, 2, 3));       // [mo, mi, B]
         x = ggml_mul_mat(ctx0, t.rot_outer, x);                       // [mo, mi, B]
         x = ggml_cont(ctx0, ggml_permute(ctx0, x, 1, 0, 2, 3));       // [mi, mo, B]

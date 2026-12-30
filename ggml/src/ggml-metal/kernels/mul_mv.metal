@@ -3491,6 +3491,73 @@ kernel void kernel_mul_mv_tq2_0_f32(
     kernel_mul_mv_tq2_0_f32_impl<N_R0_TQ2_0, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
 }
 
+inline uint georefine_load_u32_unaligned(device const uint8_t * p) {
+    return as_type<uint>(*(device const packed_uchar4 *) p);
+}
+
+constant ushort4 k_georefine_sgn16[16] = {
+    {0x0000, 0x0000, 0x0000, 0x0000}, {0x8000, 0x0000, 0x0000, 0x0000},
+    {0x0000, 0x8000, 0x0000, 0x0000}, {0x8000, 0x8000, 0x0000, 0x0000},
+    {0x0000, 0x0000, 0x8000, 0x0000}, {0x8000, 0x0000, 0x8000, 0x0000},
+    {0x0000, 0x8000, 0x8000, 0x0000}, {0x8000, 0x8000, 0x8000, 0x0000},
+    {0x0000, 0x0000, 0x0000, 0x8000}, {0x8000, 0x0000, 0x0000, 0x8000},
+    {0x0000, 0x8000, 0x0000, 0x8000}, {0x8000, 0x8000, 0x0000, 0x8000},
+    {0x0000, 0x0000, 0x8000, 0x8000}, {0x8000, 0x0000, 0x8000, 0x8000},
+    {0x0000, 0x8000, 0x8000, 0x8000}, {0x8000, 0x8000, 0x8000, 0x8000},
+};
+
+// 0x3800 = 0.5h, 0x3E00 = 1.5h (entries 0..15), 0x4100 = 2.5h (entries 16..31)
+constant ushort4 k_georefine_mag32[32] = {
+    {0x3800, 0x3800, 0x3800, 0x3800}, {0x3E00, 0x3800, 0x3800, 0x3800},
+    {0x3800, 0x3E00, 0x3800, 0x3800}, {0x3E00, 0x3E00, 0x3800, 0x3800},
+    {0x3800, 0x3800, 0x3E00, 0x3800}, {0x3E00, 0x3800, 0x3E00, 0x3800},
+    {0x3800, 0x3E00, 0x3E00, 0x3800}, {0x3E00, 0x3E00, 0x3E00, 0x3800},
+    {0x3800, 0x3800, 0x3800, 0x3E00}, {0x3E00, 0x3800, 0x3800, 0x3E00},
+    {0x3800, 0x3E00, 0x3800, 0x3E00}, {0x3E00, 0x3E00, 0x3800, 0x3E00},
+    {0x3800, 0x3800, 0x3E00, 0x3E00}, {0x3E00, 0x3800, 0x3E00, 0x3E00},
+    {0x3800, 0x3E00, 0x3E00, 0x3E00}, {0x3E00, 0x3E00, 0x3E00, 0x3E00},
+    {0x3800, 0x3800, 0x3800, 0x3800}, {0x4100, 0x3800, 0x3800, 0x3800},
+    {0x3800, 0x4100, 0x3800, 0x3800}, {0x4100, 0x4100, 0x3800, 0x3800},
+    {0x3800, 0x3800, 0x4100, 0x3800}, {0x4100, 0x3800, 0x4100, 0x3800},
+    {0x3800, 0x4100, 0x4100, 0x3800}, {0x4100, 0x4100, 0x4100, 0x3800},
+    {0x3800, 0x3800, 0x3800, 0x4100}, {0x4100, 0x3800, 0x3800, 0x4100},
+    {0x3800, 0x4100, 0x3800, 0x4100}, {0x4100, 0x4100, 0x3800, 0x4100},
+    {0x3800, 0x3800, 0x4100, 0x4100}, {0x4100, 0x3800, 0x4100, 0x4100},
+    {0x3800, 0x4100, 0x4100, 0x4100}, {0x4100, 0x4100, 0x4100, 0x4100},
+};
+
+template<int bits>
+inline float georefine_dot_vec8_h(
+        uint code,
+        half4 y0, half4 y1,
+        half qysum) {
+    const ushort row = ushort(code >> 7);
+    const ushort mag_id = row >> 1;
+    const ushort sbits = ushort(code & 0x7Fu);
+    ushort mask;
+    ushort p_base;
+    ushort base_off = 0u;
+    if (bits == 12) {
+        const uint64_t tbl = (mag_id < 8u) ? 0x4020100804020100ULL : 0x481205c0300c0380ULL;
+        mask = ushort((tbl >> ((mag_id & 7u) * 8u)) & 0xFFu);
+        p_base = (mag_id - 1u < 8u) ? 1u : 0u;
+    } else if (bits == 13) {
+        mask = k_georefine_e8_13b_mask[mag_id & 31u];
+        p_base = (mag_id - 1u < 8u) ? 1u : 0u;
+    } else {
+        mask = k_georefine_e8_14b_mask[mag_id & 63u];
+        base_off = (mag_id - 37u < 8u) ? 16u : 0u;
+        p_base = (mag_id - 1u < 8u || mag_id >= 45u) ? 1u : 0u;
+    }
+    const ushort b7 = (p_base ^ ushort(popcount(sbits))) & 1u;
+    const ushort s8 = sbits | (b7 << 7);
+
+    const half4 w0 = as_type<half4>(k_georefine_mag32[base_off + (mask & 15u)] | k_georefine_sgn16[s8 & 15u]);
+    const half4 w1 = as_type<half4>(k_georefine_mag32[base_off + (mask >> 4)]  | k_georefine_sgn16[s8 >> 4]);
+    const half dterm = (row & 1u) ? qysum : -qysum;
+    return (float) (dot(w0, y0) + dot(w1, y1) + dterm);
+}
+
 template<int nr0, int bits, typename block_t, typename args_t>
 void kernel_mul_mv_georefine_e8_1s_f32_impl(
         args_t args,
@@ -3514,38 +3581,40 @@ void kernel_mul_mv_georefine_e8_1s_f32_impl(
     const uint64_t offset1 = r1 * args.nb11 + i12 * args.nb12 + i13 * args.nb13;
     device const float4 * yb4 = (device const float4 *) (src1 + offset1);
 
-    device const block_t * ax[nr0];
-    for (int row = 0; row < nr0; ++row) {
-        const uint64_t offset0 = (first_row + row) * args.nb01 + (i12 / FC_mul_mv_r2) * args.nb02 + (i13 / FC_mul_mv_r3) * args.nb03;
-        ax[row] = (device const block_t *) (src0 + offset0);
-    }
+    const uint64_t base_off0 = (i12 / FC_mul_mv_r2) * args.nb02 + (i13 / FC_mul_mv_r3) * args.nb03;
+    device const char * row_base = src0 + base_off0;
 
     float sumf[nr0] = { 0.f };
-    const short bit_off = tiisg * bits;
-    const short w_idx = bit_off >> 5;
-    const short b_off = bit_off & 31;
-    const uint c_mask = (1u << bits) - 1u;
-    const bool spans = (b_off + bits) > 32;
+    // 2 blocks in parallel per simdgroup, 16 threads per block, 2 E8 vecs (16 weights) per thread
+    const short blk = tiisg >> 4;  // 0..1
+    const short htg = tiisg & 15;  // 0..15
+    const short byte_start = (bits == 13) ? ((htg * 26) >> 3) : ((htg >> 1) * 7 + (htg & 1) * 3);
+    const short bit_shift  = (bits == 13) ? ((htg * 26) & 7)  : ((htg & 1) * 4);
+    const uint  c_mask     = (1u << bits) - 1u;
 
-    for (int ib = 0; ib < nb; ++ib) {
-        const float4 y0 = yb4[ib * 64 + 2 * tiisg + 0];
-        const float4 y1 = yb4[ib * 64 + 2 * tiisg + 1];
-        FOR_UNROLL (short row = 0; row < nr0; ++row) {
-            if (first_row + row < args.ne01) {
-                device const block_t & xb = ax[row][ib];
-                const uint lane_w = (tiisg < bits) ? georefine_read_u32_le(xb.qs + 4 * tiisg) : 0u;
-                const uint lo = simd_shuffle(lane_w, w_idx);
-                const uint hi = simd_shuffle(lane_w, w_idx + 1);
-                const uint code = spans ? (((lo >> b_off) | (hi << (32 - b_off))) & c_mask) : ((lo >> b_off) & c_mask);
-                float4 w0, w1;
-                georefine_decode_vec8_pair(code, bits, (float) xb.d, w0, w1, false);
-                sumf[row] += dot(w0, y0) + dot(w1, y1);
-            }
+    for (int ib = blk; ib < nb; ib += 2) {
+        device const float4 * yptr = yb4 + ib * 64 + htg * 4;
+        const float4 y00 = yptr[0], y01 = yptr[1];
+        const float4 y10 = yptr[2], y11 = yptr[3];
+        const half4 hy00 = half4(y00), hy01 = half4(y01);
+        const half4 hy10 = half4(y10), hy11 = half4(y11);
+        const float4 ys0 = y00 + y01;
+        const float4 ys1 = y10 + y11;
+        const half qy0 = half(0.25f * ((ys0.x + ys0.y) + (ys0.z + ys0.w)));
+        const half qy1 = half(0.25f * ((ys1.x + ys1.y) + (ys1.z + ys1.w)));
+
+        for (short row = 0; row < nr0; ++row) {
+            const int r = min(first_row + row, args.ne01 - 1);
+            device const block_t & xb = ((device const block_t *) (row_base + (uint64_t) r * args.nb01))[ib];
+            const uint w = georefine_load_u32_unaligned(xb.qs + byte_start) >> bit_shift;
+            const float acc = georefine_dot_vec8_h<bits>(w & c_mask,           hy00, hy01, qy0)
+                            + georefine_dot_vec8_h<bits>((w >> bits) & c_mask, hy10, hy11, qy1);
+            sumf[row] += (float) xb.d * acc;
         }
     }
 
     device float * dst_f32 = (device float *) dst + (uint64_t)im * args.ne0 * args.ne1 + (uint64_t)r1 * args.ne0;
-    for (int row = 0; row < nr0; ++row) {
+    for (short row = 0; row < nr0; ++row) {
         const float tot = simd_sum(sumf[row]);
         if (tiisg == 0 && first_row + row < args.ne01) {
             dst_f32[first_row + row] = tot;
@@ -3576,42 +3645,41 @@ void kernel_mul_mv_georefine_e8_12b_2s_f32_impl(
     const uint64_t offset1 = r1 * args.nb11 + i12 * args.nb12 + i13 * args.nb13;
     device const float4 * yb4 = (device const float4 *) (src1 + offset1);
 
-    device const block_georefine_e8_12b_2s * ax[nr0];
-    for (int row = 0; row < nr0; ++row) {
-        const uint64_t offset0 = (first_row + row) * args.nb01 + (i12 / FC_mul_mv_r2) * args.nb02 + (i13 / FC_mul_mv_r3) * args.nb03;
-        ax[row] = (device const block_georefine_e8_12b_2s *) (src0 + offset0);
-    }
+    const uint64_t base_off0 = (i12 / FC_mul_mv_r2) * args.nb02 + (i13 / FC_mul_mv_r3) * args.nb03;
+    device const char * row_base = src0 + base_off0;
 
     float sumf[nr0] = { 0.f };
-    const short bit_off = tiisg * 12;
-    const short w_idx = bit_off >> 5;
-    const short b_off = bit_off & 31;
-    const bool spans = (b_off + 12) > 32;
+    const short blk = tiisg >> 4;  // 0..1
+    const short htg = tiisg & 15;  // 0..15
+    const short byte_start = (htg == 15) ? 44 : (3 * htg);
+    const short bit_shift  = (htg == 15) ? 8  : 0;
 
-    for (int ib = 0; ib < nb; ++ib) {
-        const float4 y0 = yb4[ib * 64 + 2 * tiisg + 0];
-        const float4 y1 = yb4[ib * 64 + 2 * tiisg + 1];
-        FOR_UNROLL (short row = 0; row < nr0; ++row) {
-            if (first_row + row < args.ne01) {
-                device const block_georefine_e8_12b_2s & xb = ax[row][ib];
-                const uint lane_w1 = (tiisg < 12) ? georefine_read_u32_le(xb.qs1 + 4 * tiisg) : 0u;
-                const uint lane_w2 = (tiisg < 12) ? georefine_read_u32_le(xb.qs2 + 4 * tiisg) : 0u;
-                const uint lo1 = simd_shuffle(lane_w1, w_idx);
-                const uint hi1 = simd_shuffle(lane_w1, w_idx + 1);
-                const uint lo2 = simd_shuffle(lane_w2, w_idx);
-                const uint hi2 = simd_shuffle(lane_w2, w_idx + 1);
-                const uint c1 = spans ? (((lo1 >> b_off) | (hi1 << (32 - b_off))) & 0xFFFu) : ((lo1 >> b_off) & 0xFFFu);
-                const uint c2 = spans ? (((lo2 >> b_off) | (hi2 << (32 - b_off))) & 0xFFFu) : ((lo2 >> b_off) & 0xFFFu);
-                float4 w0, w1;
-                georefine_decode_vec8_pair(c1, 12, (float) xb.d1, w0, w1, false);
-                georefine_decode_vec8_pair(c2, 12, (float) xb.d2, w0, w1, true);
-                sumf[row] += dot(w0, y0) + dot(w1, y1);
-            }
+    for (int ib = blk; ib < nb; ib += 2) {
+        device const float4 * yptr = yb4 + ib * 64 + htg * 4;
+        const float4 y00 = yptr[0], y01 = yptr[1];
+        const float4 y10 = yptr[2], y11 = yptr[3];
+        const half4 hy00 = half4(y00), hy01 = half4(y01);
+        const half4 hy10 = half4(y10), hy11 = half4(y11);
+        const float4 ys0 = y00 + y01;
+        const float4 ys1 = y10 + y11;
+        const half qy0 = half(0.25f * ((ys0.x + ys0.y) + (ys0.z + ys0.w)));
+        const half qy1 = half(0.25f * ((ys1.x + ys1.y) + (ys1.z + ys1.w)));
+
+        for (short row = 0; row < nr0; ++row) {
+            const int r = min(first_row + row, args.ne01 - 1);
+            device const block_georefine_e8_12b_2s & xb = ((device const block_georefine_e8_12b_2s *) (row_base + (uint64_t) r * args.nb01))[ib];
+            const uint w1 = georefine_load_u32_unaligned(xb.qs1 + byte_start) >> bit_shift;
+            const uint w2 = georefine_load_u32_unaligned(xb.qs2 + byte_start) >> bit_shift;
+            const float acc1 = georefine_dot_vec8_h<12>(w1 & 0xFFFu,         hy00, hy01, qy0)
+                             + georefine_dot_vec8_h<12>((w1 >> 12) & 0xFFFu, hy10, hy11, qy1);
+            const float acc2 = georefine_dot_vec8_h<12>(w2 & 0xFFFu,         hy00, hy01, qy0)
+                             + georefine_dot_vec8_h<12>((w2 >> 12) & 0xFFFu, hy10, hy11, qy1);
+            sumf[row] += (float) xb.d1 * acc1 + (float) xb.d2 * acc2;
         }
     }
 
     device float * dst_f32 = (device float *) dst + (uint64_t)im * args.ne0 * args.ne1 + (uint64_t)r1 * args.ne0;
-    for (int row = 0; row < nr0; ++row) {
+    for (short row = 0; row < nr0; ++row) {
         const float tot = simd_sum(sumf[row]);
         if (tiisg == 0 && first_row + row < args.ne01) {
             dst_f32[first_row + row] = tot;
