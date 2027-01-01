@@ -701,6 +701,8 @@ def export_lora_gguf(
     n_layer: int,
     lora_outtype: str = "f16",
     dry_run: bool = False,
+    qkv_perm: np.ndarray | None = None,
+    v_perm_full: np.ndarray | None = None,
 ) -> dict[str, Any]:
     if not lowrank_adapters:
         return {"count": 0, "out_path": str(out_path), "est_bytes": 0}
@@ -715,14 +717,14 @@ def export_lora_gguf(
     first_scale = float(first_ad.get("scale", 1.0))
     common_alpha = float(first_scale * first_rank)
 
-    planned: list[tuple[str, str, list[int], list[int], float]] = []
+    planned: list[tuple[str, str, str, list[int], list[int], float]] = []
     est_bytes = 0
     for name, ad in sorted(lowrank_adapters.items()):
-        gguf_base, _, _ = map_e8_name_to_gguf(name, n_layer)
+        gguf_base, kind, _ = map_e8_name_to_gguf(name, n_layer)
         a_shape = [int(d) for d in ad["lora_A"]["shape"]]
         b_shape = [int(d) for d in ad["lora_B"]["shape"]]
         scale = float(ad.get("scale", 1.0))
-        planned.append((name, gguf_base, a_shape, b_shape, scale))
+        planned.append((name, gguf_base, kind, a_shape, b_shape, scale))
         est_bytes += (math.prod(a_shape) + math.prod(b_shape)) * elem_bytes
 
     if dry_run:
@@ -739,11 +741,28 @@ def export_lora_gguf(
     writer.add_string(gguf.Keys.Adapter.TYPE, "lora")
     writer.add_float32(gguf.Keys.Adapter.LORA_ALPHA, common_alpha)
 
-    for name, gguf_base, a_shape, b_shape, scale in planned:
+    for name, gguf_base, kind, a_shape, b_shape, scale in planned:
         ad = lowrank_adapters[name]
         rank = a_shape[0]
         la = loader.load_tensor(ad["lora_A"]).float().numpy()
         lb = loader.load_tensor(ad["lora_B"]).float().numpy()
+
+        # Apply exact 3:1 GDN V/Z head permutation matching qwen35.cpp + build_lora_mm:
+        #   - in_proj_qkv: output rows V slice grouped -> tiled (B'_qkv = B[qkv_perm, :])
+        #   - in_proj_z  : output rows grouped -> tiled (B'_z = B[v_perm_full, :])
+        #   - out_proj   : build_lora_mm feeds raw TILED `cur` to lora_a (A'_out = A[:, v_perm_full])
+        if kind == "linear_attn.in_proj_qkv":
+            if qkv_perm is None or lb.shape[0] != int(qkv_perm.shape[0]):
+                raise ValueError(f"GDN in_proj_qkv LoRA permutation mismatch for {name!r}: B={lb.shape}")
+            lb = lb[qkv_perm, :]
+        elif kind == "linear_attn.in_proj_z":
+            if v_perm_full is None or lb.shape[0] != int(v_perm_full.shape[0]):
+                raise ValueError(f"GDN in_proj_z LoRA permutation mismatch for {name!r}: B={lb.shape}")
+            lb = lb[v_perm_full, :]
+        elif kind == "linear_attn.out_proj":
+            if v_perm_full is None or la.shape[1] != int(v_perm_full.shape[0]):
+                raise ValueError(f"GDN out_proj LoRA permutation mismatch for {name!r}: A={la.shape}")
+            la = la[:, v_perm_full]
 
         # Fold any residual scale difference into lora_B so llama.cpp applies exact `scale`
         eff_llama_scale = common_alpha / float(rank)
@@ -1272,6 +1291,12 @@ def export_model(args: argparse.Namespace) -> None:
     if not args.dry_run:
         out_dir.mkdir(parents=True, exist_ok=True)
 
+    # Precompute GDN V-head permutations BEFORE LoRA + main GGUF export so BOTH share exact 3:1 GDN coordinates!
+    v_perm_full = gdn_v_row_permutation(num_k_heads, num_v_heads, head_v_dim)  # 6144
+    v_perm_1d = gdn_v_row_permutation(num_k_heads, num_v_heads, 1)             # 48
+    qk_dim = head_k_dim * num_k_heads * 2                                      # 4096
+    qkv_perm = np.concatenate([np.arange(qk_dim, dtype=np.int64), qk_dim + v_perm_full])
+
     lora_info: dict[str, Any] = {"count": 0}
     if not args.no_lora and lowrank_adapters:
         lora_info = export_lora_gguf(
@@ -1281,6 +1306,8 @@ def export_model(args: argparse.Namespace) -> None:
             n_layer=n_layer,
             lora_outtype=args.lora_outtype,
             dry_run=args.dry_run,
+            qkv_perm=qkv_perm,
+            v_perm_full=v_perm_full,
         )
         print(f"[export] LoRA      : {lora_gguf} ({lora_info['count']} adapters, "
               f"alpha={lora_info.get('alpha')}, {lora_info['est_bytes'] / (1024 ** 2):.2f} MiB)")
@@ -1303,12 +1330,6 @@ def export_model(args: argparse.Namespace) -> None:
         print(f"[export] Dry-run manifest check PASSED in {time.time() - t0:.2f}s.")
         loader.close()
         return
-
-    # Precompute GDN V-head permutations
-    v_perm_full = gdn_v_row_permutation(num_k_heads, num_v_heads, head_v_dim)  # 6144
-    v_perm_1d = gdn_v_row_permutation(num_k_heads, num_v_heads, 1)             # 48
-    qk_dim = head_k_dim * num_k_heads * 2                                      # 4096
-    qkv_perm = np.concatenate([np.arange(qk_dim, dtype=np.int64), qk_dim + v_perm_full])
 
     # 2. Write main GGUF
     writer = GGUFWriter(path=model_gguf, arch="qwen35")
