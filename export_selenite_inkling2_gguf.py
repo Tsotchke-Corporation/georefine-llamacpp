@@ -1214,6 +1214,28 @@ def quantize_tensor_np(arr_f32: np.ndarray, qtype: GGMLQuantizationType, chunk_r
 # =====================================================================================
 # Inkling2 / Inkling2Loop Name & Metadata Helpers (Exact `conversion/inkling2.py` Parity)
 # =====================================================================================
+def extract_loop_config(text_cfg: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Extract Inkling2Loop configuration from either legacy `loop_config` dict or transformers 5.28 flat keys."""
+    if text_cfg.get("loop_config"):
+        lc = text_cfg["loop_config"]
+        return {
+            "core_start": int(lc["core_start"]),
+            "core_end": int(lc["core_end"]),
+            "num_passes": int(lc["num_passes"]),
+            "gate_rank": int(lc["gate_rank"]),
+            "is_varloop": bool(lc.get("is_varloop", False)),
+        }
+    if "loop_layer_index_start" in text_cfg and "loop_layer_index_end" in text_cfg:
+        return {
+            "core_start": int(text_cfg["loop_layer_index_start"]),
+            "core_end": int(text_cfg["loop_layer_index_end"]),
+            "num_passes": int(text_cfg.get("loop_num_passes", 2)),
+            "gate_rank": int(text_cfg["loop_gate_rank"]),
+            "is_varloop": bool(text_cfg.get("loop_is_varloop", text_cfg.get("is_varloop", False))),
+        }
+    return None
+
+
 def is_bit_exact_text_tensor(orig_k: str, gname: str, shape: tuple[int, ...]) -> bool:
     """Fail-closed F32 protection matching `conversion/inkling2.py` & `selenite_inkling2_hf_loader.py`."""
     if len(shape) < 2 or math.prod(shape) < 4096:
@@ -1242,13 +1264,14 @@ def is_bit_exact_text_tensor(orig_k: str, gname: str, shape: tuple[int, ...]) ->
         "attention_input",
         "mlp_input",
         "final_input",
+        "message_input",
+        "message_gate",
         "sink_proj",
         "post_attention_convolution",
         "post_mlp_convolution",
         "controllers.",
         "middle_cycle_cross_pass",
         "cross_pass_messages",
-        "relative_position_bias",
         "rel_logits_proj",
         "sconv",
         "l2_clip",
@@ -1264,8 +1287,11 @@ def normalize_text_hf_name(name: str) -> str | None:
     name = name.replace("model.language_model.", "model.").replace("model.llm.", "model.")
     name = re.sub(r"attn_res\.attn_queries\.(\d+)", lambda m: f"layers.{int(m[1]) + 1}.attention_input.query", name)
     name = name.replace("mlp.gate.bias", "mlp.gate.e_score_correction_bias")
-    name = name.replace(".linear.", ".")
     return name
+
+
+_MSG_GATE_RE = re.compile(r"^model\.layers\.(\d+)\.(q|k|v|mlp)_message_gate\.(down_proj|forget_gate_proj|message_gate_proj)\.weight$")
+_KV_SCONV_RE = re.compile(r"^model\.layers\.(\d+)\.self_attn\.(k|v)_proj\.sconv\.(conv1d\.weight|static_weight|weight_proj\.weight)$")
 
 
 def map_and_transform_text_tensor(
@@ -1275,11 +1301,23 @@ def map_and_transform_text_tensor(
     loop_cfg: Mapping[str, Any] | None,
     cross_pass_buf: dict[str, torch.Tensor],
 ) -> list[tuple[str, torch.Tensor]]:
-    """Map HF Inkling2/Inkling2Loop non-expert tensor -> list[(gguf_name, transformed_tensor)]."""
+    """Map HF Inkling2/Inkling2Loop non-expert tensor (both raw & transformers 5.28) -> list[(gguf_name, tensor)]."""
     name = normalize_text_hf_name(orig_name)
     if name is None:
         return []
 
+    # 1. Transformers 5.28 stacked cross-pass message queries: [n_core, 4, n_embd] (order: q, k, v, mlp)
+    if name == "model.message_input.query":
+        if loop_cfg is None:
+            raise ValueError("Inkling2Loop: found model.message_input.query without loop config")
+        start = int(loop_cfg["core_start"])
+        end = int(loop_cfg["core_end"])
+        n_core = end - start
+        if tensor.ndim != 3 or tensor.shape[0] != n_core or tensor.shape[1] != 4:
+            raise ValueError(f"Inkling2Loop: unexpected message_input.query shape {tuple(tensor.shape)} for core [{start}, {end})")
+        return [(f"blk.{start + i}.loop_msg_query.weight", tensor[i].contiguous()) for i in range(n_core)]
+
+    # 2. Legacy separate q / kv cross-pass message queries
     if loop_cfg is not None and name in _QUERY_KINDS:
         cross_pass_buf[_QUERY_KINDS[name]] = tensor
         if len(cross_pass_buf) < 2:
@@ -1295,12 +1333,48 @@ def map_and_transform_text_tensor(
             out.append((f"blk.{start + i}.loop_msg_query.weight", query))
         return out
 
+    # 3. Transformers 5.28 message gates: {q,k,v,mlp}_message_gate.{down_proj,forget_gate_proj,message_gate_proj}.weight
+    m_mg = _MSG_GATE_RE.match(name)
+    if m_mg:
+        bid = int(m_mg.group(1))
+        ctrl = "ffn" if m_mg.group(2) == "mlp" else m_mg.group(2)
+        proj = {"down_proj": "down", "forget_gate_proj": "forget", "message_gate_proj": "gain"}[m_mg.group(3)]
+        return [(f"blk.{bid}.loop_{ctrl}_ctrl_{proj}.weight", tensor)]
+
+    # 4. Transformers 5.28 K/V short convolutions:
+    #    - SWA layers:  self_attn.{k,v}_proj.sconv.conv1d.weight [C, 1, K] -> squeeze(1) [C, K]
+    #    - Full layers: self_attn.{k,v}_proj.sconv.static_weight [K, C] -> flip(0).T [C, K]
+    #                   self_attn.{k,v}_proj.sconv.weight_proj.weight [H*K, D] -> identity
+    m_sc = _KV_SCONV_RE.match(name)
+    if m_sc:
+        bid = int(m_sc.group(1))
+        kv = m_sc.group(2)
+        sub = m_sc.group(3)
+        if sub == "conv1d.weight":
+            t_out = tensor.squeeze(1).contiguous() if tensor.ndim == 3 else tensor.contiguous()
+            return [(f"blk.{bid}.attn_{kv}_conv.weight", t_out)]
+        if sub == "static_weight":
+            return [(f"blk.{bid}.attn_{kv}_conv.weight", tensor.flip(0).T.contiguous())]
+        return [(f"blk.{bid}.attn_{kv}_conv_proj.weight", tensor)]
+
     m_bid = re.search(r"layers\.(\d+)\.", name)
     bid = int(m_bid.group(1)) if m_bid else None
 
-    if name.endswith(".o_proj.gate_proj.weight"):
-        assert bid is not None
-        return [(f"blk.{bid}.attn_gate.weight", tensor)]
+    # 5. Transformers 5.28 Q clip & relative position bias submodules
+    if bid is not None:
+        if name.endswith((".self_attn.q_proj.norm", ".self_attn.q_proj.norm.scale")):
+            return [(f"blk.{bid}.attn_q_clip.weight", tensor)]
+        if name.endswith(".self_attn.relative_position_bias.linear.weight"):
+            return [(f"blk.{bid}.attn_rel.weight", tensor)]
+        if name.endswith((".self_attn.relative_position_bias.norm", ".self_attn.relative_position_bias.norm.scale")):
+            return [(f"blk.{bid}.attn_rel_clip.weight", tensor)]
+        if name.endswith(".self_attn.relative_position_bias.proj"):
+            return [(f"blk.{bid}.attn_rel_bias.weight", tensor.T.contiguous())]
+        if name.endswith(".o_proj.gate_proj.weight"):
+            return [(f"blk.{bid}.attn_gate.weight", tensor)]
+
+    # 6. Strip PEFT / transformers 5.28 `.linear.` wrapper on {q,k,v,o}_proj.linear.weight
+    name = name.replace(".linear.", ".")
 
     for static, conv in ((".static_weight", ".conv1d.weight"), (".static_w", ".weight")):
         if name.endswith(static):
@@ -1329,9 +1403,9 @@ def map_and_transform_text_tensor(
     raise ValueError(f"Inkling2: unmapped text tensor {orig_name!r} (normalized: {name!r})")
 
 
-def write_inkling2_vocab(writer: GGUFWriter, model_dir: Path, text_cfg: Mapping[str, Any]) -> None:
+def write_inkling2_vocab(writer: GGUFWriter, model_dir: Path, text_cfg: Mapping[str, Any], root_cfg: Mapping[str, Any] | None = None) -> None:
     """Write Inkling2 GPT-2 BPE tokenizer metadata matching `conversion/inkling2.py:set_vocab`."""
-    unpadded_vocab = int(text_cfg["unpadded_vocab_size"])
+    unpadded_vocab = int(text_cfg.get("unpadded_vocab_size") or text_cfg["vocab_size"])
     tok_json_path = model_dir / "tokenizer.json"
     if not tok_json_path.is_file():
         raise FileNotFoundError(f"Missing tokenizer.json in {model_dir}")
@@ -1364,6 +1438,8 @@ def write_inkling2_vocab(writer: GGUFWriter, model_dir: Path, text_cfg: Mapping[
 
     special = gguf.SpecialVocab(model_dir, load_merges=True)
     eos = text_cfg.get("eos_token_id")
+    if eos is None and root_cfg is not None:
+        eos = root_cfg.get("eos_token_id")
     if isinstance(eos, list):
         eos = eos[0]
     if eos is not None:
@@ -1378,34 +1454,41 @@ def write_inkling2_metadata(
     text_cfg: Mapping[str, Any],
     *,
     model_name: str,
-    is_loop: bool,
+    loop_cfg: Mapping[str, Any] | None,
 ) -> tuple[int, list[bool]]:
     n_layer = int(text_cfg["num_hidden_layers"])
     layer_types = text_cfg.get("layer_types")
     if layer_types is None:
         local = set(int(i) for i in text_cfg.get("local_layer_ids", []))
         layer_types = ["hybrid_sliding" if i in local else "hybrid" for i in range(n_layer)]
-    is_swa = [t == "hybrid_sliding" for t in layer_types]
+    is_swa = [t in ("hybrid_sliding", "sliding_attention") for t in layer_types]
 
     head_dim = int(text_cfg["head_dim"])
-    swa_head_dim = int(text_cfg.get("swa_head_dim", head_dim))
+    swa_head_dim = int(text_cfg.get("swa_head_dim") or head_dim)
     n_head_full = int(text_cfg["num_attention_heads"])
-    n_head_swa = int(text_cfg.get("swa_num_attention_heads", n_head_full))
+    n_head_swa = int(text_cfg.get("swa_num_attention_heads") or n_head_full)
     n_kv_full = int(text_cfg["num_key_value_heads"])
-    n_kv_swa = int(text_cfg.get("swa_num_key_value_heads", n_kv_full))
+    n_kv_swa = int(text_cfg.get("swa_num_key_value_heads") or n_kv_full)
     n_head_arr = [n_head_swa if s else n_head_full for s in is_swa]
     n_kv_arr = [n_kv_swa if s else n_kv_full for s in is_swa]
 
-    n_ff_exp = int(text_cfg.get("moe_intermediate_size", text_cfg.get("intermediate_size")))
-    conv_k = int(text_cfg.get("conv_kernel_size", text_cfg.get("sconv_kernel_size", 4)))
+    n_ff_exp = int(text_cfg.get("moe_intermediate_size") or text_cfg.get("intermediate_size"))
+    n_expert = int(text_cfg.get("n_routed_experts") or text_cfg.get("num_local_experts"))
+    conv_k = int(text_cfg.get("conv_kernel_size") or text_cfg.get("sconv_kernel_size") or 4)
+    route_scale_val = text_cfg.get("route_scale")
+    if route_scale_val is None:
+        route_scale_val = text_cfg.get("routed_scaling_factor")
+    route_scale = float(1.0 if route_scale_val is None else route_scale_val)
+    max_pos = int(text_cfg.get("max_position_embeddings") or 262144)
+    unpadded_vocab = int(text_cfg.get("unpadded_vocab_size") or text_cfg["vocab_size"])
 
     writer.add_name(model_name)
     writer.add_type(gguf.GGUFType.MODEL)
     writer.add_file_type(gguf.LlamaFileType.GUESSED)
     writer.add_block_count(n_layer)
-    writer.add_context_length(int(text_cfg["max_position_embeddings"]))
+    writer.add_context_length(max_pos)
     writer.add_embedding_length(int(text_cfg["hidden_size"]))
-    writer.add_feed_forward_length(int(text_cfg.get("intermediate_size", n_ff_exp)))
+    writer.add_feed_forward_length(int(text_cfg.get("intermediate_size") or n_ff_exp))
     writer.add_head_count(n_head_arr)
     writer.add_head_count_kv(n_kv_arr)
     writer.add_key_length(head_dim)
@@ -1413,20 +1496,20 @@ def write_inkling2_metadata(
     writer.add_key_length_swa(swa_head_dim)
     writer.add_value_length_swa(swa_head_dim)
     writer.add_layer_norm_rms_eps(float(text_cfg["rms_norm_eps"]))
-    writer.add_expert_count(int(text_cfg["n_routed_experts"]))
+    writer.add_expert_count(n_expert)
     writer.add_expert_used_count(int(text_cfg["num_experts_per_tok"]))
     writer.add_expert_feed_forward_length(n_ff_exp)
     writer.add_vocab_size(int(text_cfg["vocab_size"]))
-    writer.add_vocab_size_unpadded(int(text_cfg["unpadded_vocab_size"]))
+    writer.add_vocab_size_unpadded(unpadded_vocab)
     writer.add_rope_dimension_count(0)
     writer.add_sliding_window(int(text_cfg["sliding_window_size"]))
     writer.add_sliding_window_pattern(is_swa)
     writer.add_shortconv_l_cache(conv_k)
-    writer.add_expert_weights_scale(float(text_cfg.get("route_scale", 1.0)))
+    writer.add_expert_weights_scale(route_scale)
     writer.add_activation_situ_beta(float(text_cfg["mlp_gate_softcap"]))
     writer.add_activation_situ_linear_beta(float(text_cfg["mlp_up_softcap"]))
     writer.add_attn_res_block_size(int(text_cfg["n_layers_per_attn_res_block"]))
-    writer.add_final_logit_softcapping(float(text_cfg.get("final_logit_softcapping", 0.0)))
+    writer.add_final_logit_softcapping(float(text_cfg.get("final_logit_softcapping") or 0.0))
     writer.add_relative_length(int(text_cfg["d_rel"]))
     writer.add_relative_extent(int(text_cfg["rel_extent"]))
     writer.add_qk_clip(float(text_cfg["qk_l2_clip_threshold"]))
@@ -1434,13 +1517,12 @@ def write_inkling2_metadata(
     writer.add_log_scale_floor(int(text_cfg["log_scaling_n_floor"]))
     writer.add_log_scale_alpha(float(text_cfg["log_scaling_alpha"]))
 
-    if is_loop:
-        loop = text_cfg["loop_config"]
-        writer.add_loop_start(int(loop["core_start"]))
-        writer.add_loop_end(int(loop["core_end"]))
-        writer.add_loop_count(int(loop["num_passes"]))
-        writer.add_loop_gate_rank(int(loop["gate_rank"]))
-        writer.add_loop_varying(bool(loop["is_varloop"]))
+    if loop_cfg is not None:
+        writer.add_loop_start(int(loop_cfg["core_start"]))
+        writer.add_loop_end(int(loop_cfg["core_end"]))
+        writer.add_loop_count(int(loop_cfg["num_passes"]))
+        writer.add_loop_gate_rank(int(loop_cfg["gate_rank"]))
+        writer.add_loop_varying(bool(loop_cfg["is_varloop"]))
 
     # Gate native Selenite v6 mixed-rate TCVQ256 + NVFP4 MoE path (default-OFF for stock GGUFs)
     writer.add_bool("selenite.tcvq256", True)
@@ -1623,15 +1705,16 @@ def export_selenite_inkling2(
 
     cfg = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
     text_cfg = cfg.get("text_config") or cfg
-    is_loop = "loop_config" in text_cfg and text_cfg["loop_config"] is not None
+    loop_cfg = extract_loop_config(text_cfg)
+    is_loop = loop_cfg is not None
     arch_enum = gguf.MODEL_ARCH.INKLING2_LOOP if is_loop else gguf.MODEL_ARCH.INKLING2
     arch_str = gguf.MODEL_ARCH_NAMES[arch_enum]
     n_layer = int(text_cfg["num_hidden_layers"])
-    n_expert = int(text_cfg["n_routed_experts"])
+    n_expert = int(text_cfg.get("n_routed_experts") or text_cfg.get("num_local_experts"))
     n_embd = int(text_cfg["hidden_size"])
-    n_ff_exp = int(text_cfg.get("moe_intermediate_size", text_cfg.get("intermediate_size")))
+    n_ff_exp = int(text_cfg.get("moe_intermediate_size") or text_cfg.get("intermediate_size"))
     vocab_size = int(text_cfg["vocab_size"])
-    unpadded_vocab = int(text_cfg["unpadded_vocab_size"])
+    unpadded_vocab = int(text_cfg.get("unpadded_vocab_size") or vocab_size)
 
     vocab_qt = _QTYPE_BY_NAME[vocab_qtype_name]
     attn_q6_qt = _QTYPE_BY_NAME[attn_q6_name]
@@ -1878,7 +1961,6 @@ def export_selenite_inkling2(
         # 5. Map all text non-expert tensors
         tensor_map = gguf.get_tensor_name_map(arch_enum, n_layer)
         cross_pass_buf: dict[str, torch.Tensor] = {}
-        loop_cfg = text_cfg.get("loop_config") if is_loop else None
         mapped_text: list[tuple[str, torch.Tensor, GGMLQuantizationType]] = []
         seen_text: set[str] = set()
         counts_by_qt: dict[str, int] = {}
@@ -1917,8 +1999,8 @@ def export_selenite_inkling2(
         if not dry_run:
             out_dir.mkdir(parents=True, exist_ok=True)
             writer = GGUFWriter(path=model_path, arch=arch_str)
-            write_inkling2_metadata(writer, text_cfg, model_name=model_name, is_loop=is_loop)
-            write_inkling2_vocab(writer, model_dir, text_cfg)
+            write_inkling2_metadata(writer, text_cfg, model_name=model_name, loop_cfg=loop_cfg)
+            write_inkling2_vocab(writer, model_dir, text_cfg, root_cfg=cfg)
         else:
             writer = None
 
@@ -2237,12 +2319,194 @@ def _pack_synthetic_glcu(src_dir: Path, out_dir: Path, glcu_name: str = "synth.g
     (out_dir / "glc_uni_index.json").write_text(json.dumps(idx_manifest, indent=2), encoding="utf-8")
 
 
+def verify_hf_transformers528_mapping() -> None:
+    """Unit test covering ALL 28 HF transformers 5.28 Inkling2LoopForConditionalGeneration non-expert text key
+    patterns and exact 24-layer Inkling-2-Mini shapes, verifying zero unmapped keys, zero duplicate GGUF names,
+    exact `inkling2.cpp` / `inkling2-loop.cpp` shapes, exact `static_weight` flip+transpose, exact
+    `relative_position_bias.proj` transpose, exact `message_input.query` split, and `extract_loop_config`."""
+    n_layer = 24
+    full_layers = {5, 11, 17, 23}
+    core_start, core_end = 6, 18
+    n_core = core_end - core_start
+    n_embd = 2304
+    n_head = 24
+    n_kv = 8
+    head_dim = 128
+    d_rel = 16
+    rel_extent = 1024
+    conv_k = 4
+    n_expert = 128
+    gate_rank = 64
+
+    # Verify extract_loop_config on BOTH flat transformers 5.28 keys and legacy nested loop_config dict
+    lc_flat = extract_loop_config({
+        "loop_layer_index_start": core_start,
+        "loop_layer_index_end": core_end,
+        "loop_num_passes": 2,
+        "loop_gate_rank": gate_rank,
+    })
+    lc_dict = extract_loop_config({
+        "loop_config": {
+            "core_start": core_start,
+            "core_end": core_end,
+            "num_passes": 2,
+            "gate_rank": gate_rank,
+            "is_varloop": False,
+        }
+    })
+    assert lc_flat == lc_dict == {
+        "core_start": 6,
+        "core_end": 18,
+        "num_passes": 2,
+        "gate_rank": 64,
+        "is_varloop": False,
+    }, f"extract_loop_config mismatch: {lc_flat} vs {lc_dict}"
+
+    # Build a complete 24-layer HF transformers 5.28 non-expert text state dict with exact real shapes
+    # (use small numeric sentinel tensors for transform checks + exact shapes via empty/arange)
+    sd: dict[str, torch.Tensor] = {}
+    sd["model.language_model.embed_tokens.weight"] = torch.empty(256, n_embd)
+    sd["model.language_model.embed_tokens.embed_norm.weight"] = torch.empty(n_embd)
+    sd["lm_head.weight"] = torch.empty(256, n_embd)
+    sd["model.language_model.norm.weight"] = torch.empty(n_embd)
+    sd["model.language_model.final_input.query"] = torch.empty(n_embd)
+    msg_q_ref = torch.arange(n_core * 4 * n_embd, dtype=torch.float32).reshape(n_core, 4, n_embd)
+    sd["model.language_model.message_input.query"] = msg_q_ref
+
+    k_static_ref = torch.arange(conv_k * (n_kv * head_dim), dtype=torch.float32).reshape(conv_k, n_kv * head_dim)
+    rel_proj_ref = torch.arange(d_rel * rel_extent, dtype=torch.float32).reshape(d_rel, rel_extent)
+
+    for i in range(n_layer):
+        is_full = i in full_layers
+        p = f"model.language_model.layers.{i}"
+        if i > 0:
+            sd[f"{p}.attention_input.query"] = torch.empty((3, n_embd) if is_full else (n_embd,))
+        sd[f"{p}.mlp_input.query"] = torch.empty(n_embd)
+        if not is_full:
+            sd[f"{p}.input_layernorm.weight"] = torch.empty(n_embd)
+        else:
+            sd[f"{p}.q_input_layernorm.weight"] = torch.empty(n_embd)
+            sd[f"{p}.k_input_layernorm.weight"] = torch.empty(n_embd)
+            sd[f"{p}.v_input_layernorm.weight"] = torch.empty(n_embd)
+        sd[f"{p}.post_attention_layernorm.weight"] = torch.empty(n_embd)
+        sd[f"{p}.post_attention_convolution.conv1d.weight"] = torch.empty(n_embd, 1, conv_k)
+        sd[f"{p}.post_mlp_convolution.conv1d.weight"] = torch.empty(n_embd, 1, conv_k)
+        sd[f"{p}.mlp.gate.weight"] = torch.empty(n_expert, n_embd)
+        sd[f"{p}.mlp.gate.e_score_correction_bias"] = torch.empty(n_expert)
+        sd[f"{p}.self_attn.q_proj.linear.weight"] = torch.empty(n_head * head_dim, n_embd)
+        sd[f"{p}.self_attn.k_proj.linear.weight"] = torch.empty(n_kv * head_dim, n_embd)
+        sd[f"{p}.self_attn.v_proj.linear.weight"] = torch.empty(n_kv * head_dim, n_embd)
+        sd[f"{p}.self_attn.o_proj.linear.weight"] = torch.empty(n_embd, n_head * head_dim)
+        sd[f"{p}.self_attn.o_proj.gate_proj.weight"] = torch.empty(n_head * head_dim, n_embd)
+        sd[f"{p}.self_attn.sink_proj.weight"] = torch.empty(n_head, n_embd)
+        if not is_full:
+            sd[f"{p}.self_attn.k_proj.sconv.conv1d.weight"] = torch.empty(n_kv * head_dim, 1, conv_k)
+            sd[f"{p}.self_attn.v_proj.sconv.conv1d.weight"] = torch.empty(n_kv * head_dim, 1, conv_k)
+        else:
+            sd[f"{p}.self_attn.k_proj.sconv.static_weight"] = k_static_ref if i == 5 else torch.empty(conv_k, n_kv * head_dim)
+            sd[f"{p}.self_attn.v_proj.sconv.static_weight"] = torch.empty(conv_k, n_kv * head_dim)
+            sd[f"{p}.self_attn.k_proj.sconv.weight_proj.weight"] = torch.empty(n_kv * conv_k, n_embd)
+            sd[f"{p}.self_attn.v_proj.sconv.weight_proj.weight"] = torch.empty(n_kv * conv_k, n_embd)
+        sd[f"{p}.self_attn.q_proj.norm"] = torch.empty(n_head, head_dim)
+        sd[f"{p}.self_attn.relative_position_bias.linear.weight"] = torch.empty(n_head * d_rel, n_embd)
+        sd[f"{p}.self_attn.relative_position_bias.norm"] = torch.empty(n_head, d_rel)
+        sd[f"{p}.self_attn.relative_position_bias.proj"] = rel_proj_ref if i == 0 else torch.empty(d_rel, rel_extent)
+        if core_start <= i < core_end:
+            for ctrl in ("q", "k", "v", "mlp"):
+                sd[f"{p}.{ctrl}_message_gate.down_proj.weight"] = torch.empty(gate_rank, 2 * n_embd)
+                sd[f"{p}.{ctrl}_message_gate.forget_gate_proj.weight"] = torch.empty(n_embd, gate_rank)
+                sd[f"{p}.{ctrl}_message_gate.message_gate_proj.weight"] = torch.empty(n_embd, gate_rank)
+
+    tensor_map = gguf.get_tensor_name_map(gguf.MODEL_ARCH.INKLING2_LOOP, n_layer)
+    cross_pass_buf: dict[str, torch.Tensor] = {}
+    mapped: dict[str, torch.Tensor] = {}
+    for orig_k, t in sorted(sd.items()):
+        outs = map_and_transform_text_tensor(orig_k, t, tensor_map, lc_flat, cross_pass_buf)
+        assert outs, f"Key mapped to empty list: {orig_k}"
+        for gname, xformed in outs:
+            assert gname not in mapped, f"Duplicate GGUF tensor name {gname!r} from {orig_k!r}"
+            mapped[gname] = xformed
+            # Verify all control / norm / conv / router / message gate tensors remain bit-exact F32
+            if not any(gname.endswith(s) for s in (
+                "token_embd.weight", "output.weight",
+                ".attn_q.weight", ".attn_k.weight", ".attn_v.weight",
+                ".attn_output.weight", ".attn_gate.weight", ".attn_rel.weight",
+            )):
+                assert is_bit_exact_text_tensor(orig_k, gname, tuple(xformed.shape)), (
+                    f"Expected bit-exact F32 protection for {orig_k!r} -> {gname!r}"
+                )
+
+    # Verify exact expected GGUF tensor set & PyTorch shapes (reversed GGML ne[] order) matching inkling2.cpp + inkling2-loop.cpp
+    expected_shapes: dict[str, tuple[int, ...]] = {
+        "token_embd.weight": (256, n_embd),
+        "token_embd_norm.weight": (n_embd,),
+        "output.weight": (256, n_embd),
+        "output_norm.weight": (n_embd,),
+        "output_res_query.weight": (n_embd,),
+    }
+    for i in range(n_layer):
+        is_full = i in full_layers
+        expected_shapes[f"blk.{i}.attn_q.weight"] = (n_head * head_dim, n_embd)
+        expected_shapes[f"blk.{i}.attn_k.weight"] = (n_kv * head_dim, n_embd)
+        expected_shapes[f"blk.{i}.attn_v.weight"] = (n_kv * head_dim, n_embd)
+        expected_shapes[f"blk.{i}.attn_output.weight"] = (n_embd, n_head * head_dim)
+        expected_shapes[f"blk.{i}.attn_gate.weight"] = (n_head * head_dim, n_embd)
+        expected_shapes[f"blk.{i}.attn_q_clip.weight"] = (n_head, head_dim)
+        expected_shapes[f"blk.{i}.attn_sink_proj.weight"] = (n_head, n_embd)
+        expected_shapes[f"blk.{i}.attn_rel.weight"] = (n_head * d_rel, n_embd)
+        expected_shapes[f"blk.{i}.attn_rel_bias.weight"] = (rel_extent, d_rel)
+        expected_shapes[f"blk.{i}.attn_rel_clip.weight"] = (n_head, d_rel)
+        expected_shapes[f"blk.{i}.attn_k_conv.weight"] = (n_kv * head_dim, conv_k)
+        expected_shapes[f"blk.{i}.attn_v_conv.weight"] = (n_kv * head_dim, conv_k)
+        expected_shapes[f"blk.{i}.attn_post_conv.weight"] = (n_embd, conv_k)
+        expected_shapes[f"blk.{i}.ffn_post_conv.weight"] = (n_embd, conv_k)
+        if not is_full:
+            expected_shapes[f"blk.{i}.attn_norm.weight"] = (n_embd,)
+        else:
+            expected_shapes[f"blk.{i}.attn_q_inp_norm.weight"] = (n_embd,)
+            expected_shapes[f"blk.{i}.attn_k_inp_norm.weight"] = (n_embd,)
+            expected_shapes[f"blk.{i}.attn_v_inp_norm.weight"] = (n_embd,)
+            expected_shapes[f"blk.{i}.attn_k_conv_proj.weight"] = (n_kv * conv_k, n_embd)
+            expected_shapes[f"blk.{i}.attn_v_conv_proj.weight"] = (n_kv * conv_k, n_embd)
+        if i > 0:
+            expected_shapes[f"blk.{i}.attn_res_query.weight"] = (3, n_embd) if is_full else (n_embd,)
+        expected_shapes[f"blk.{i}.ffn_res_query.weight"] = (n_embd,)
+        expected_shapes[f"blk.{i}.ffn_norm.weight"] = (n_embd,)
+        expected_shapes[f"blk.{i}.ffn_gate_inp.weight"] = (n_expert, n_embd)
+        expected_shapes[f"blk.{i}.exp_probs_b.bias"] = (n_expert,)
+        if core_start <= i < core_end:
+            expected_shapes[f"blk.{i}.loop_msg_query.weight"] = (4, n_embd)
+            for ctrl in ("q", "k", "v", "ffn"):
+                expected_shapes[f"blk.{i}.loop_{ctrl}_ctrl_down.weight"] = (gate_rank, 2 * n_embd)
+                expected_shapes[f"blk.{i}.loop_{ctrl}_ctrl_gain.weight"] = (n_embd, gate_rank)
+                expected_shapes[f"blk.{i}.loop_{ctrl}_ctrl_forget.weight"] = (n_embd, gate_rank)
+
+    missing = sorted(set(expected_shapes) - set(mapped))
+    extra = sorted(set(mapped) - set(expected_shapes))
+    assert not missing and not extra, f"HF 5.28 GGUF key mismatch: missing={missing[:8]}, extra={extra[:8]}"
+    for gname, exp_shp in expected_shapes.items():
+        got_shp = tuple(int(d) for d in mapped[gname].shape)
+        assert got_shp == exp_shp, f"Shape mismatch on {gname}: got {got_shp}, expected {exp_shp}"
+
+    # Verify exact numerical layout transforms
+    assert torch.equal(mapped["blk.5.attn_k_conv.weight"], k_static_ref.flip(0).T.contiguous())
+    assert torch.equal(mapped["blk.0.attn_rel_bias.weight"], rel_proj_ref.T.contiguous())
+    for idx in range(n_core):
+        assert torch.equal(mapped[f"blk.{core_start + idx}.loop_msg_query.weight"], msg_q_ref[idx])
+
+    print(
+        f"[self-test] HF transformers 5.28 text key mapping unit test PASSED "
+        f"({len(sd)} HF keys -> {len(mapped)} GGUF tensors across 24 layers, 0 missing, 0 duplicates)!"
+    )
+
+
 def run_self_test(work_root: Path | None = None, llama_cli_path: Path | None = None) -> int:
-    """Build a synthetic Selenite v6 Inkling2Loop + Inkling2v checkpoint covering ALL 7 expert tiers,
-    export from BOTH sharded v6 and Unified `.glcu`, verify 0.0e+00 bit-exact TCVQ256 & NVFP4 roundtrip,
-    and optionally verify real inference via `llama-cli`!
+    """Build a synthetic Selenite v6 Inkling2Loop + Inkling2v checkpoint covering ALL 7 expert tiers
+    and HF transformers 5.28 text keys, export from BOTH sharded v6 and Unified `.glcu`, verify
+    0.0e+00 bit-exact TCVQ256 & NVFP4 roundtrip, and optionally verify real inference via `llama-cli`!
     """
     t0 = time.perf_counter()
+    verify_hf_transformers528_mapping()
     if work_root is None:
         work_root = _SCRIPT_DIR / "build" / "selenite_inkling2_selftest"
     if work_root.exists():
@@ -2295,7 +2559,7 @@ def run_self_test(work_root: Path | None = None, llama_cli_path: Path | None = N
             "swa_num_attention_heads": n_head,
             "swa_num_key_value_heads": n_head_kv,
             "swa_head_dim": head_dim,
-            "n_routed_experts": n_expert,
+            "num_local_experts": n_expert,
             "num_experts_per_tok": n_expert_used,
             "vocab_size": n_vocab_padded,
             "unpadded_vocab_size": n_vocab_unpadded,
@@ -2304,8 +2568,8 @@ def run_self_test(work_root: Path | None = None, llama_cli_path: Path | None = N
             "rms_norm_eps": 1e-6,
             "sliding_window_size": swa_window,
             "layer_types": ["hybrid_sliding", "hybrid", "hybrid_sliding", "hybrid"],
-            "conv_kernel_size": conv_k,
-            "route_scale": 1.0,
+            "sconv_kernel_size": conv_k,
+            "routed_scaling_factor": 1.0,
             "mlp_gate_softcap": 3.0,
             "mlp_up_softcap": 3.0,
             "n_layers_per_attn_res_block": attn_res_block,
@@ -2316,7 +2580,10 @@ def run_self_test(work_root: Path | None = None, llama_cli_path: Path | None = N
             "rel_l2_clip_threshold": 16.0,
             "log_scaling_n_floor": 16,
             "log_scaling_alpha": 0.1,
-            "loop_config": loop_cfg,
+            "loop_layer_index_start": loop_cfg["core_start"],
+            "loop_layer_index_end": loop_cfg["core_end"],
+            "loop_num_passes": loop_cfg["num_passes"],
+            "loop_gate_rank": loop_cfg["gate_rank"],
         },
         "vision_config": {
             "hidden_size": vis_hidden,
@@ -2403,43 +2670,44 @@ def run_self_test(work_root: Path | None = None, llama_cli_path: Path | None = N
     _add_raw("model.language_model.norm.weight", torch.ones(n_embd))
     _add_raw("model.language_model.final_input.query", torch.randn(n_embd) * 0.05)
 
-    # Loop cross-pass message queries
+    # Loop cross-pass message queries (HF transformers 5.28 stacked [n_core, 4, n_embd])
     n_core = loop_cfg["core_end"] - loop_cfg["core_start"]
-    _add_raw("model.language_model.middle_cycle_cross_pass_queries", torch.randn(2 * n_core, n_embd) * 0.05)
-    _add_raw("model.language_model.middle_cycle_cross_pass_kv_queries", torch.randn(2 * n_core, n_embd) * 0.05)
+    _add_raw("model.language_model.message_input.query", torch.randn(n_core, 4, n_embd) * 0.05)
 
-    # Per-layer Inkling2Loop non-experts
+    # Per-layer Inkling2Loop non-experts (HF transformers 5.28 key layout)
     for i in range(n_layer):
         is_swa = cfg["text_config"]["layer_types"][i] == "hybrid_sliding"
         ext = swa_window if is_swa else rel_extent
         p = f"model.language_model.layers.{i}"
         q_fn = _add_q5h if is_swa else _add_q6h
-        q_fn(f"{p}.self_attn.q_proj.weight", torch.randn(n_head * head_dim, n_embd) * 0.04, 1000 + i * 10 + 0)
-        q_fn(f"{p}.self_attn.k_proj.weight", torch.randn(n_head_kv * head_dim, n_embd) * 0.04, 1000 + i * 10 + 1)
-        q_fn(f"{p}.self_attn.v_proj.weight", torch.randn(n_head_kv * head_dim, n_embd) * 0.04, 1000 + i * 10 + 2)
-        q_fn(f"{p}.self_attn.o_proj.weight", torch.randn(n_embd, n_head * head_dim) * 0.04, 1000 + i * 10 + 3)
+        q_fn(f"{p}.self_attn.q_proj.linear.weight", torch.randn(n_head * head_dim, n_embd) * 0.04, 1000 + i * 10 + 0)
+        q_fn(f"{p}.self_attn.k_proj.linear.weight", torch.randn(n_head_kv * head_dim, n_embd) * 0.04, 1000 + i * 10 + 1)
+        q_fn(f"{p}.self_attn.v_proj.linear.weight", torch.randn(n_head_kv * head_dim, n_embd) * 0.04, 1000 + i * 10 + 2)
+        q_fn(f"{p}.self_attn.o_proj.linear.weight", torch.randn(n_embd, n_head * head_dim) * 0.04, 1000 + i * 10 + 3)
         q_fn(f"{p}.self_attn.o_proj.gate_proj.weight", torch.randn(n_head * head_dim, n_embd) * 0.04, 1000 + i * 10 + 4)
-        _add_raw(f"{p}.self_attn.q_l2_clip.scale", torch.ones(n_head, head_dim))
+        _add_raw(f"{p}.self_attn.q_proj.norm", torch.ones(n_head, head_dim))
         _add_raw(f"{p}.self_attn.sink_proj.weight", torch.randn(n_head, n_embd) * 0.04)
-        _add_raw(f"{p}.self_attn.r_proj.weight", torch.randn(n_head * d_rel, n_embd) * 0.04)
-        _add_raw(f"{p}.self_attn.rel_logits_proj.proj", torch.randn(d_rel, ext) * 0.04)
-        _add_raw(f"{p}.self_attn.rel_l2_clip.scale", torch.ones(n_head, d_rel))
-        _add_raw(f"{p}.self_attn.k_sconv.conv1d.weight", torch.randn(n_head_kv * head_dim, 1, conv_k) * 0.04)
-        _add_raw(f"{p}.self_attn.v_sconv.conv1d.weight", torch.randn(n_head_kv * head_dim, 1, conv_k) * 0.04)
+        _add_raw(f"{p}.self_attn.relative_position_bias.linear.weight", torch.randn(n_head * d_rel, n_embd) * 0.04)
+        _add_raw(f"{p}.self_attn.relative_position_bias.proj", torch.randn(d_rel, ext) * 0.04)
+        _add_raw(f"{p}.self_attn.relative_position_bias.norm", torch.ones(n_head, d_rel))
         _add_raw(f"{p}.post_attention_convolution.conv1d.weight", torch.randn(n_embd, 1, conv_k) * 0.04)
         _add_raw(f"{p}.post_mlp_convolution.conv1d.weight", torch.randn(n_embd, 1, conv_k) * 0.04)
 
         if is_swa:
             _add_raw(f"{p}.input_layernorm.weight", torch.ones(n_embd))
+            _add_raw(f"{p}.self_attn.k_proj.sconv.conv1d.weight", torch.randn(n_head_kv * head_dim, 1, conv_k) * 0.04)
+            _add_raw(f"{p}.self_attn.v_proj.sconv.conv1d.weight", torch.randn(n_head_kv * head_dim, 1, conv_k) * 0.04)
         else:
             _add_raw(f"{p}.q_input_layernorm.weight", torch.ones(n_embd))
             _add_raw(f"{p}.k_input_layernorm.weight", torch.ones(n_embd))
             _add_raw(f"{p}.v_input_layernorm.weight", torch.ones(n_embd))
-            _add_raw(f"{p}.self_attn.k_sconv.weight_proj.weight", torch.randn(n_head_kv * conv_k, n_embd) * 0.04)
-            _add_raw(f"{p}.self_attn.v_sconv.weight_proj.weight", torch.randn(n_head_kv * conv_k, n_embd) * 0.04)
+            _add_raw(f"{p}.self_attn.k_proj.sconv.static_weight", torch.randn(conv_k, n_head_kv * head_dim) * 0.04)
+            _add_raw(f"{p}.self_attn.v_proj.sconv.static_weight", torch.randn(conv_k, n_head_kv * head_dim) * 0.04)
+            _add_raw(f"{p}.self_attn.k_proj.sconv.weight_proj.weight", torch.randn(n_head_kv * conv_k, n_embd) * 0.04)
+            _add_raw(f"{p}.self_attn.v_proj.sconv.weight_proj.weight", torch.randn(n_head_kv * conv_k, n_embd) * 0.04)
 
         if i > 0:
-            _add_raw(f"{p}.attention_input.query", torch.randn(1 if is_swa else 3, n_embd) * 0.05)
+            _add_raw(f"{p}.attention_input.query", torch.randn((n_embd,) if is_swa else (3, n_embd)) * 0.05)
         _add_raw(f"{p}.mlp_input.query", torch.randn(n_embd) * 0.05)
         _add_raw(f"{p}.post_attention_layernorm.weight", torch.ones(n_embd))
         _add_raw(f"{p}.mlp.gate.weight", torch.randn(n_expert, n_embd) * 0.05)
@@ -2447,10 +2715,10 @@ def run_self_test(work_root: Path | None = None, llama_cli_path: Path | None = N
 
         if loop_cfg["core_start"] <= i < loop_cfg["core_end"]:
             rk = loop_cfg["gate_rank"]
-            for ctrl in ("q_controller", "k_controller", "v_controller", "mlp_controller"):
-                _add_raw(f"{p}.{ctrl}.down_proj.weight", torch.randn(rk, 2 * n_embd) * 0.04)
-                _add_raw(f"{p}.{ctrl}.gain_proj.weight", torch.randn(n_embd, rk) * 0.04)
-                _add_raw(f"{p}.{ctrl}.forget_proj.weight", torch.randn(n_embd, rk) * 0.04)
+            for ctrl in ("q", "k", "v", "mlp"):
+                _add_raw(f"{p}.{ctrl}_message_gate.down_proj.weight", torch.randn(rk, 2 * n_embd) * 0.04)
+                _add_raw(f"{p}.{ctrl}_message_gate.message_gate_proj.weight", torch.randn(n_embd, rk) * 0.04)
+                _add_raw(f"{p}.{ctrl}_message_gate.forget_gate_proj.weight", torch.randn(n_embd, rk) * 0.04)
 
     # Full Inkling2v Vision Tower + Merger (q6 + raw)
     _add_raw("model.vision_tower.embeddings.class_embedding", torch.randn(vis_hidden) * 0.02)

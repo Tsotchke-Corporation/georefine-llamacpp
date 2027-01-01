@@ -299,6 +299,56 @@ static std::vector<float> eval_mul_mat_id_on_backend(
     return out;
 }
 
+static std::vector<float> eval_mul_mat_id_add_on_backend(
+    ggml_backend_t bk,
+    ggml_type wtype0,
+    ggml_type wtype1,
+    int64_t M, int64_t K, int64_t n_exp, int64_t top_k, int64_t n_tok,
+    const std::vector<uint8_t> & w0_raw,
+    const std::vector<uint8_t> & w1_raw,
+    const std::vector<float> & x_raw,
+    const std::vector<int32_t> & ids0_raw,
+    const std::vector<int32_t> & ids1_raw
+) {
+    ggml_init_params p = { ggml_tensor_overhead() * 16, NULL, true };
+    ggml_context * ctx = ggml_init(p);
+    ggml_tensor * W0   = ggml_new_tensor_3d(ctx, wtype0, K, M, n_exp);
+    ggml_tensor * W1   = ggml_new_tensor_3d(ctx, wtype1, K, M, n_exp);
+    ggml_tensor * X    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, 1, n_tok);
+    ggml_tensor * IDS0 = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, top_k, n_tok);
+    ggml_tensor * IDS1 = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, top_k, n_tok);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, bk);
+    ggml_backend_tensor_set(W0,   w0_raw.data(),   0, w0_raw.size());
+    ggml_backend_tensor_set(W1,   w1_raw.data(),   0, w1_raw.size());
+    ggml_backend_tensor_set(X,    x_raw.data(),    0, x_raw.size() * sizeof(float));
+    ggml_backend_tensor_set(IDS0, ids0_raw.data(), 0, ids0_raw.size() * sizeof(int32_t));
+    ggml_backend_tensor_set(IDS1, ids1_raw.data(), 0, ids1_raw.size() * sizeof(int32_t));
+
+    const size_t gsz = ggml_tensor_overhead() * 32 + ggml_graph_overhead();
+    std::vector<uint8_t> gbuf(gsz);
+    ggml_init_params gp = { gsz, gbuf.data(), true };
+    ggml_context * gctx = ggml_init(gp);
+    ggml_cgraph * gf = ggml_new_graph(gctx);
+
+    ggml_tensor * Y0 = ggml_mul_mat_id(gctx, W0, X, IDS0);
+    ggml_tensor * Y1 = ggml_mul_mat_id(gctx, W1, X, IDS1);
+    ggml_tensor * Y  = ggml_add(gctx, Y0, Y1);
+    ggml_build_forward_expand(gf, Y);
+
+    ggml_gallocr_t allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(bk));
+    ggml_gallocr_alloc_graph(allocr, gf);
+    ggml_backend_graph_compute(bk, gf);
+
+    std::vector<float> out((size_t)M * (size_t)top_k * (size_t)n_tok);
+    ggml_backend_tensor_get(Y, out.data(), 0, out.size() * sizeof(float));
+
+    ggml_gallocr_free(allocr);
+    ggml_free(gctx);
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    return out;
+}
+
 static std::vector<float> eval_get_rows_and_cpy_on_backend(
     ggml_backend_t bk,
     ggml_type wtype,
@@ -577,7 +627,7 @@ int main(int argc, char ** argv) {
                 build_synthetic_tcvq_matrix(k, M_e, K_e, true, 90000ull + (uint64_t)pass * 1000 + (uint64_t)k * 37 + (uint64_t)e, we, w_ref_e[e]);
                 memcpy(w_all.data() + (size_t)e * exp_bytes, we.data(), exp_bytes);
             }
-            for (int64_t n_tok : { (int64_t)1, (int64_t)8 }) {
+            for (int64_t n_tok : { (int64_t)1, (int64_t)8, (int64_t)16 }) {
                 uint64_t rng = 424242ull + (uint64_t)k * 19 + (uint64_t)n_tok;
                 std::vector<float> x((size_t)K_e * (size_t)n_tok);
                 for (size_t i = 0; i < x.size(); ++i) {
@@ -619,6 +669,51 @@ int main(int argc, char ** argv) {
                     if (st_gpu.max_abs >= 1e-5 || st_gpu.rel_l2 >= 1e-5) {
                         fprintf(stderr, "FAIL MUL_MAT_ID %s (%s k=%d n_tok=%lld) max_abs=%.3e rel_l2=%.3e\n",
                                 gpu_name.c_str(), pass_tag, k, (long long)n_tok, st_gpu.max_abs, st_gpu.rel_l2);
+                        return 1;
+                    }
+                    total_checks++;
+                }
+            }
+            // Test two-bucket MUL_MAT_ID + ADD accumulation (exercises CUDA fusion.cu guard & mixed-rate MoE sum)
+            if (pass == 0 && k == 5) {
+                std::vector<int32_t> ids0((size_t)top_k * 2), ids1((size_t)top_k * 2);
+                for (int64_t t = 0; t < 2; ++t) {
+                    for (int64_t s = 0; s < top_k; ++s) {
+                        const int32_t e = (int32_t)((t + s) % n_exp);
+                        ids0[(size_t)t * (size_t)top_k + (size_t)s] = (e < 2) ? e : -1;
+                        ids1[(size_t)t * (size_t)top_k + (size_t)s] = (e >= 2) ? e : -1;
+                    }
+                }
+                uint64_t rng = 777777ull;
+                std::vector<float> x2((size_t)K_e * 2);
+                for (size_t i = 0; i < x2.size(); ++i) {
+                    x2[i] = ((float)(int32_t)(splitmix64_next(rng) & 0xFFFFu) / 32768.0f - 1.0f) * 0.5f;
+                }
+                std::vector<float> y_sum_ref((size_t)M_e * (size_t)top_k * 2, 0.0f);
+                for (int64_t t = 0; t < 2; ++t) {
+                    for (int64_t s = 0; s < top_k; ++s) {
+                        const int32_t e = (int32_t)((t + s) % n_exp);
+                        for (int64_t m = 0; m < M_e; ++m) {
+                            double acc = 0.0;
+                            const float * wp = w_ref_e[e].data() + (size_t)m * (size_t)K_e;
+                            const float * xp = x2.data() + (size_t)t * (size_t)K_e;
+                            for (int64_t j = 0; j < K_e; ++j) acc += (double)wp[j] * (double)xp[j];
+                            y_sum_ref[((size_t)t * (size_t)top_k + (size_t)s) * (size_t)M_e + (size_t)m] = (float)acc;
+                        }
+                    }
+                }
+                auto y_add_cpu = eval_mul_mat_id_add_on_backend(cpu, wt, wt, M_e, K_e, n_exp, top_k, 2, w_all, w_all, x2, ids0, ids1);
+                auto st_add_cpu = compare_vecs(y_sum_ref, y_add_cpu);
+                if (st_add_cpu.max_abs >= 1e-5 || st_add_cpu.rel_l2 >= 1e-5) {
+                    fprintf(stderr, "FAIL MUL_MAT_ID+ADD CPU k=%d max_abs=%.3e rel_l2=%.3e\n", k, st_add_cpu.max_abs, st_add_cpu.rel_l2);
+                    return 1;
+                }
+                total_checks++;
+                if (gpu) {
+                    auto y_add_gpu = eval_mul_mat_id_add_on_backend(gpu, wt, wt, M_e, K_e, n_exp, top_k, 2, w_all, w_all, x2, ids0, ids1);
+                    auto st_add_gpu = compare_vecs(y_sum_ref, y_add_gpu);
+                    if (st_add_gpu.max_abs >= 1e-5 || st_add_gpu.rel_l2 >= 1e-5) {
+                        fprintf(stderr, "FAIL MUL_MAT_ID+ADD %s k=%d max_abs=%.3e rel_l2=%.3e\n", gpu_name.c_str(), k, st_add_gpu.max_abs, st_add_gpu.rel_l2);
                         return 1;
                     }
                     total_checks++;

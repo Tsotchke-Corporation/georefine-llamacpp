@@ -6,6 +6,7 @@
 #include "dsv4-hc.cuh"
 #include "fp8.cuh"
 #include "gated_delta_net.cuh"
+#include "georefine-tcvq256.cuh"
 #include "inkling2.cuh"
 #include "mm.cuh"
 #include "mmq-few.cuh"
@@ -218,7 +219,8 @@ static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_
             !ggml_cuda_should_fuse_mul_mat(shared_up, shared_gate, shared) ||
             ggml_get_src_scale(up, 0) || ggml_get_src_scale(shared_up, 0) ||
             !up->src[0]->buffer ||
-            !ggml_is_quantized(up->src[0]->type)) {
+            !ggml_is_quantized(up->src[0]->type) ||
+            ggml_type_is_georefine_tcvq256(up->src[0]->type)) {
         return false;
     }
     const ggml_tensor * input = up->src[1];
@@ -2814,7 +2816,7 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         }
         const ggml_tensor * src0 = node->src[0];
         const ggml_tensor * src1 = node->src[1];
-        if (!ggml_is_quantized(src0->type) || !ggml_is_contiguous(src1)) {
+        if (!ggml_is_quantized(src0->type) || ggml_type_is_georefine_tcvq256(src0->type) || !ggml_is_contiguous(src1)) {
             continue;
         }
         auto it = producers.find(ggml_cuda_convert_producer(src1));

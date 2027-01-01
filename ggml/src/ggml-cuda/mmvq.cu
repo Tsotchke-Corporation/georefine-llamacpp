@@ -8,6 +8,7 @@
 #include "convert.cuh"
 #include "quantize.cuh"
 #include "fusion.cuh"
+#include "georefine-tcvq256.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
 
@@ -358,7 +359,7 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
 }
 
 bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
-    if (!ggml_is_quantized(type)) {
+    if (!ggml_is_quantized(type) || ggml_type_is_georefine_tcvq256(type)) {
         return false;
     }
     // k-quants cost more to decode and mvq redoes that per column, so MMQ wins sooner.

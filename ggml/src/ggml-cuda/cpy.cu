@@ -1,8 +1,10 @@
 #include "common-context.cuh"
 #include "common-launch.cuh"
+#include "convert.cuh"
 #include "cpy.cuh"
 #include "dequantize.cuh"
 #include "cpy-utils.cuh"
+#include "georefine-tcvq256.cuh"
 #if defined(GGML_USE_MUSA) && defined(GGML_MUSA_MUDNN_COPY)
 #include "ggml-musa/mudnn.cuh"
 #endif // GGML_USE_MUSA && GGML_MUSA_MUDNN_COPY
@@ -650,6 +652,31 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
         } else {
             ggml_cpy_scalar_cuda<int32_t, float>
                 (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
+        }
+    } else if (ggml_type_is_georefine_tcvq256(src0->type) &&
+               (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16 || src1->type == GGML_TYPE_BF16)) {
+        GGML_ASSERT(nb00 == (int64_t) ggml_type_size(src0->type));
+        GGML_ASSERT(ggml_is_contiguous(src1));
+        if (contiguous_srcs) {
+            if (src1->type == GGML_TYPE_F32) {
+                ggml_get_to_fp32_cuda(src0->type)(src0_ddc, (float *) src1_ddc, ne, main_stream);
+            } else if (src1->type == GGML_TYPE_F16) {
+                ggml_get_to_fp16_cuda(src0->type)(src0_ddc, (half *) src1_ddc, ne, main_stream);
+            } else {
+                ggml_get_to_bf16_cuda(src0->type)(src0_ddc, (nv_bfloat16 *) src1_ddc, ne, main_stream);
+            }
+        } else {
+            const int64_t ne03 = src0->ne[3];
+            const int64_t s01 = nb01 / nb00;
+            const int64_t s02 = nb02 / nb00;
+            const int64_t s03 = nb03 / nb00;
+            if (src1->type == GGML_TYPE_F32) {
+                ggml_get_to_fp32_nc_cuda(src0->type)(src0_ddc, (float *) src1_ddc, ne00, ne01, ne02, ne03, s01, s02, s03, main_stream);
+            } else if (src1->type == GGML_TYPE_F16) {
+                ggml_get_to_fp16_nc_cuda(src0->type)(src0_ddc, (half *) src1_ddc, ne00, ne01, ne02, ne03, s01, s02, s03, main_stream);
+            } else {
+                ggml_get_to_bf16_nc_cuda(src0->type)(src0_ddc, (nv_bfloat16 *) src1_ddc, ne00, ne01, ne02, ne03, s01, s02, s03, main_stream);
+            }
         }
     } else {
         GGML_ABORT("%s: unsupported type combination (%s to %s)\n", __func__,

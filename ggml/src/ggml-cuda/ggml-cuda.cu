@@ -3840,6 +3840,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 if (src0_type == GGML_TYPE_I32 && src1_type == GGML_TYPE_I32) {
                     return true;
                 }
+                if (src0_type >= GGML_TYPE_GEOREFINE_TCVQ256_K3 && src0_type <= GGML_TYPE_GEOREFINE_TCVQ256_K7 &&
+                    (src1_type == GGML_TYPE_F32 || src1_type == GGML_TYPE_F16 || src1_type == GGML_TYPE_BF16) &&
+                    op->src[0]->nb[0] == ggml_type_size(src0_type) && ggml_is_contiguous(op->src[1])) {
+                    return true;
+                }
                 if (src0_type == src1_type && ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1])) {
                     return true;
                 }
