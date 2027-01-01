@@ -338,6 +338,55 @@ typedef struct {
 } block_georefine_bw16;
 static_assert(sizeof(block_georefine_bw16) == sizeof(ggml_half) + 4 + 48, "wrong georefine_bw16 block size/padding");
 
+// GeoRefine Selenite TCVQ256 blocks (256-state 2D bitshift trellis, B=128 weights = T=64 pairs/block)
+// Supports both zero_prefix (init_st = 0) and continuous row_zero (init_st = prior block's tail state).
+// Dequantized rotated weight (unit-RMS, multiplied by per-row row_rms post-matmul):
+//   w_rot[2*t + {0,1}] = cb_k[2 * ((prev_st[t] << k) | syms[t]) + {0,1}] * rel_u8_lut[rel_u8]
+#define QK_GEOREFINE_TCVQ256 128
+
+#define GEOREFINE_TCVQ256_LUT_REL_OFF    0
+#define GEOREFINE_TCVQ256_LUT_CB_K3_OFF  256
+#define GEOREFINE_TCVQ256_LUT_CB_K4_OFF  4352
+#define GEOREFINE_TCVQ256_LUT_CB_K5_OFF  12544
+#define GEOREFINE_TCVQ256_LUT_CB_K6_OFF  28928
+#define GEOREFINE_TCVQ256_LUT_CB_K7_OFF  61696
+#define GEOREFINE_TCVQ256_LUT_TOTAL_FLOATS 127232
+
+typedef struct {
+    uint8_t rel_u8;
+    uint8_t init_st;
+    uint8_t qs[24];
+} block_georefine_tcvq256_k3;
+static_assert(sizeof(block_georefine_tcvq256_k3) == 26, "wrong georefine_tcvq256_k3 block size/padding");
+
+typedef struct {
+    uint8_t rel_u8;
+    uint8_t init_st;
+    uint8_t qs[32];
+} block_georefine_tcvq256_k4;
+static_assert(sizeof(block_georefine_tcvq256_k4) == 34, "wrong georefine_tcvq256_k4 block size/padding");
+
+typedef struct {
+    uint8_t rel_u8;
+    uint8_t init_st;
+    uint8_t qs[40];
+} block_georefine_tcvq256_k5;
+static_assert(sizeof(block_georefine_tcvq256_k5) == 42, "wrong georefine_tcvq256_k5 block size/padding");
+
+typedef struct {
+    uint8_t rel_u8;
+    uint8_t init_st;
+    uint8_t qs[48];
+} block_georefine_tcvq256_k6;
+static_assert(sizeof(block_georefine_tcvq256_k6) == 50, "wrong georefine_tcvq256_k6 block size/padding");
+
+typedef struct {
+    uint8_t rel_u8;
+    uint8_t init_st;
+    uint8_t qs[56];
+} block_georefine_tcvq256_k7;
+static_assert(sizeof(block_georefine_tcvq256_k7) == 58, "wrong georefine_tcvq256_k7 block size/padding");
+
 //
 // Super-block quantization structures
 //

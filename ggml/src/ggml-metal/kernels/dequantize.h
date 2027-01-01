@@ -964,3 +964,48 @@ void dequantize_georefine_bw16(device const block_georefine_bw16 * xb, short il,
 
     reg = (type4x4) reg_f;
 }
+
+template <int k_in>
+static inline uint georefine_tcvq256_extract_sym(device const uint8_t * qs, int t) {
+    const int bit = k_in * t;
+    const int bo  = bit >> 3;
+    const int sh  = bit & 7;
+    uint v = (uint) qs[bo];
+    if (sh + k_in > 8) {
+        v |= ((uint) qs[bo + 1]) << 8;
+    }
+    return (v >> sh) & ((1u << k_in) - 1u);
+}
+
+template <typename type4x4, typename block_q, int k_in, int cb_off>
+static inline void dequantize_georefine_tcvq256_sub16(
+        device const block_q * xb,
+        short il,
+        device const float * tcvq_lut,
+        thread type4x4 & reg) {
+    const float rel_gain = tcvq_lut[GEOREFINE_TCVQ256_LUT_REL_OFF + xb->rel_u8];
+    device const float * cb = tcvq_lut + cb_off;
+    const int t0 = (int) il * 8;
+    uint st;
+    if (il == 0) {
+        st = (uint) xb->init_st;
+    } else if (k_in == 3) {
+        const uint sm3 = georefine_tcvq256_extract_sym<3>(xb->qs, t0 - 3);
+        const uint sm2 = georefine_tcvq256_extract_sym<3>(xb->qs, t0 - 2);
+        const uint sm1 = georefine_tcvq256_extract_sym<3>(xb->qs, t0 - 1);
+        st = ((sm3 << 6) | (sm2 << 3) | sm1) & 0xFFu;
+    } else {
+        const uint sm2 = georefine_tcvq256_extract_sym<k_in>(xb->qs, t0 - 2);
+        const uint sm1 = georefine_tcvq256_extract_sym<k_in>(xb->qs, t0 - 1);
+        st = ((sm2 << k_in) | sm1) & 0xFFu;
+    }
+    float4x4 reg_f;
+    for (int p = 0; p < 8; ++p) {
+        const uint s   = georefine_tcvq256_extract_sym<k_in>(xb->qs, t0 + p);
+        const uint idx = (st << k_in) | s;
+        reg_f[p >> 1][(p & 1) * 2 + 0] = cb[2 * idx + 0] * rel_gain;
+        reg_f[p >> 1][(p & 1) * 2 + 1] = cb[2 * idx + 1] * rel_gain;
+        st = idx & 0xFFu;
+    }
+    reg = (type4x4) reg_f;
+}

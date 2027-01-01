@@ -3,6 +3,7 @@
 
 #include "ggml-quants.h"
 #include "ggml-impl.h"
+#include "ggml-threading.h"
 #include "ggml-cpu/ggml-cpu-impl.h"
 #include "ggml-cpu.h"
 
@@ -2766,6 +2767,248 @@ void dequantize_row_georefine_bw16(const block_georefine_bw16 * GGML_RESTRICT x,
         }
     }
 }
+
+// ====================== GeoRefine Selenite TCVQ256 (k_in in {3, 4, 5, 6, 7})
+
+static float    g_georefine_tcvq256_lut[GEOREFINE_TCVQ256_LUT_TOTAL_FLOATS];
+static int      g_georefine_tcvq256_lut_initialized = 0;
+static uint64_t g_georefine_tcvq256_lut_version     = 0;
+
+typedef struct {
+    uint64_t key;
+    uint32_t idx;
+} georefine_tcvq256_perm_item_t;
+
+static int georefine_tcvq256_perm_cmp(const void * a, const void * b) {
+    const georefine_tcvq256_perm_item_t * pa = (const georefine_tcvq256_perm_item_t *) a;
+    const georefine_tcvq256_perm_item_t * pb = (const georefine_tcvq256_perm_item_t *) b;
+    if (pa->key < pb->key) return -1;
+    if (pa->key > pb->key) return  1;
+    return (pa->idx < pb->idx) ? -1 : (pa->idx > pb->idx ? 1 : 0);
+}
+
+static size_t georefine_tcvq256_cb_offset(int k_in) {
+    switch (k_in) {
+        case 3: return GEOREFINE_TCVQ256_LUT_CB_K3_OFF;
+        case 4: return GEOREFINE_TCVQ256_LUT_CB_K4_OFF;
+        case 5: return GEOREFINE_TCVQ256_LUT_CB_K5_OFF;
+        case 6: return GEOREFINE_TCVQ256_LUT_CB_K6_OFF;
+        case 7: return GEOREFINE_TCVQ256_LUT_CB_K7_OFF;
+        default: return 0;
+    }
+}
+
+static size_t georefine_tcvq256_cb_nfloats(int k_in) {
+    return (size_t) 256 * ((size_t) 1 << k_in) * 2;
+}
+
+// Deterministic SplitMix64 codebook & REL_U8_LUT matching glcu_tcvq256_codec.py 1-to-1
+static void georefine_tcvq256_init_defaults_unlocked(void) {
+    const double log025 = log(0.25);
+    const double step   = log(16.0) / 255.0;
+    for (int i = 0; i < 256; ++i) {
+        g_georefine_tcvq256_lut[GEOREFINE_TCVQ256_LUT_REL_OFF + i] = (float) exp(log025 + (double) i * step);
+    }
+
+    const double pi = 3.14159265358979323846;
+    const double phi_gold = (1.0 + sqrt(5.0)) / 2.0;
+    const double phi_step = (2.0 * pi) / (phi_gold * phi_gold);
+
+    for (int k_in = 3; k_in <= 7; ++k_in) {
+        const uint32_t total = 256u * (1u << k_in);
+        float * pts = (float *) malloc((size_t) total * 2 * sizeof(float));
+        georefine_tcvq256_perm_item_t * items = (georefine_tcvq256_perm_item_t *) malloc((size_t) total * sizeof(georefine_tcvq256_perm_item_t));
+        GGML_ASSERT(pts != NULL && items != NULL);
+
+        double sum_sq = 0.0;
+        for (uint32_t i = 0; i < total; ++i) {
+            double u = ((double) i + 0.5) / (double) total;
+            if (u > 0.99999) u = 0.99999;
+            double phi = (double) i * phi_step;
+            double r   = sqrt(-2.0 * log(1.0 - u));
+            float px   = (float) (r * cos(phi));
+            float py   = (float) (r * sin(phi));
+            pts[2 * i + 0] = px;
+            pts[2 * i + 1] = py;
+            sum_sq += (double) px * (double) px + (double) py * (double) py;
+
+            uint64_t x = ((uint64_t) i + (uint64_t) (777 + k_in)) * 0x9E3779B97F4A7C15ULL;
+            x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+            x = x ^ (x >> 31);
+            items[i].key = x;
+            items[i].idx = i;
+        }
+        const float scale = (float) sqrt(1.0 / (sum_sq / (double) (2 * total)));
+        for (uint32_t i = 0; i < 2 * total; ++i) {
+            pts[i] *= scale;
+        }
+        qsort(items, total, sizeof(georefine_tcvq256_perm_item_t), georefine_tcvq256_perm_cmp);
+
+        float * dst = g_georefine_tcvq256_lut + georefine_tcvq256_cb_offset(k_in);
+        for (uint32_t i = 0; i < total; ++i) {
+            const uint32_t src_i = items[i].idx;
+            dst[2 * i + 0] = pts[2 * src_i + 0];
+            dst[2 * i + 1] = pts[2 * src_i + 1];
+        }
+        free(items);
+        free(pts);
+    }
+
+    g_georefine_tcvq256_lut_initialized = 1;
+    g_georefine_tcvq256_lut_version++;
+}
+
+static inline void georefine_tcvq256_ensure_luts(void) {
+    if (!g_georefine_tcvq256_lut_initialized) {
+        ggml_critical_section_start();
+        if (!g_georefine_tcvq256_lut_initialized) {
+            georefine_tcvq256_init_defaults_unlocked();
+        }
+        ggml_critical_section_end();
+    }
+}
+
+void ggml_georefine_tcvq256_reset_default_luts(void) {
+    ggml_critical_section_start();
+    georefine_tcvq256_init_defaults_unlocked();
+    ggml_critical_section_end();
+}
+
+void ggml_georefine_tcvq256_set_codebook(int k_in, const float * cb_flat, size_t n_floats) {
+    GGML_ASSERT(k_in >= 3 && k_in <= 7);
+    const size_t expected = georefine_tcvq256_cb_nfloats(k_in);
+    GGML_ASSERT(cb_flat != NULL && n_floats == expected);
+    ggml_critical_section_start();
+    if (!g_georefine_tcvq256_lut_initialized) {
+        georefine_tcvq256_init_defaults_unlocked();
+    }
+    memcpy(g_georefine_tcvq256_lut + georefine_tcvq256_cb_offset(k_in), cb_flat, expected * sizeof(float));
+    g_georefine_tcvq256_lut_version++;
+    ggml_critical_section_end();
+}
+
+void ggml_georefine_tcvq256_set_rel_u8_lut(const float * rel_lut, size_t n_floats) {
+    GGML_ASSERT(rel_lut != NULL && n_floats == 256);
+    ggml_critical_section_start();
+    if (!g_georefine_tcvq256_lut_initialized) {
+        georefine_tcvq256_init_defaults_unlocked();
+    }
+    memcpy(g_georefine_tcvq256_lut + GEOREFINE_TCVQ256_LUT_REL_OFF, rel_lut, 256 * sizeof(float));
+    g_georefine_tcvq256_lut_version++;
+    ggml_critical_section_end();
+}
+
+const float * ggml_georefine_tcvq256_get_lut_table(void) {
+    georefine_tcvq256_ensure_luts();
+    return g_georefine_tcvq256_lut;
+}
+
+uint64_t ggml_georefine_tcvq256_get_lut_version(void) {
+    georefine_tcvq256_ensure_luts();
+    return g_georefine_tcvq256_lut_version;
+}
+
+// Exact bit-unpackers matching selenite_tcvq256_decode.h / glcu_tcvq256_codec.py
+static inline void georefine_tcvq256_unpack_k3(const uint8_t packed[24], uint8_t syms[64]) {
+    for (int g = 0; g < 8; ++g) {
+        const uint8_t * p = packed + g * 3;
+        const uint32_t b24 = ((uint32_t) p[0]) | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16);
+        for (int j = 0; j < 8; ++j) {
+            syms[g * 8 + j] = (uint8_t) ((b24 >> (3 * j)) & 0x07u);
+        }
+    }
+}
+
+static inline void georefine_tcvq256_unpack_k4(const uint8_t packed[32], uint8_t syms[64]) {
+    for (int i = 0; i < 32; ++i) {
+        const uint8_t b = packed[i];
+        syms[2 * i + 0] = (uint8_t) (b & 0x0Fu);
+        syms[2 * i + 1] = (uint8_t) ((b >> 4) & 0x0Fu);
+    }
+}
+
+static inline void georefine_tcvq256_unpack_k5(const uint8_t packed[40], uint8_t syms[64]) {
+    for (int g = 0; g < 8; ++g) {
+        const uint8_t * p = packed + g * 5;
+        const uint64_t b40 = ((uint64_t) p[0])
+                           | ((uint64_t) p[1] << 8)
+                           | ((uint64_t) p[2] << 16)
+                           | ((uint64_t) p[3] << 24)
+                           | ((uint64_t) p[4] << 32);
+        for (int j = 0; j < 8; ++j) {
+            syms[g * 8 + j] = (uint8_t) ((b40 >> (5 * j)) & 0x1Fu);
+        }
+    }
+}
+
+static inline void georefine_tcvq256_unpack_k6(const uint8_t packed[48], uint8_t syms[64]) {
+    for (int g = 0; g < 16; ++g) {
+        const uint8_t * p = packed + g * 3;
+        const uint32_t b24 = ((uint32_t) p[0]) | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16);
+        syms[g * 4 + 0] = (uint8_t) (b24 & 0x3Fu);
+        syms[g * 4 + 1] = (uint8_t) ((b24 >> 6) & 0x3Fu);
+        syms[g * 4 + 2] = (uint8_t) ((b24 >> 12) & 0x3Fu);
+        syms[g * 4 + 3] = (uint8_t) ((b24 >> 18) & 0x3Fu);
+    }
+}
+
+static inline void georefine_tcvq256_unpack_k7(const uint8_t packed[56], uint8_t syms[64]) {
+    for (int g = 0; g < 8; ++g) {
+        const uint8_t * p = packed + g * 7;
+        const uint64_t b56 = ((uint64_t) p[0])
+                           | ((uint64_t) p[1] << 8)
+                           | ((uint64_t) p[2] << 16)
+                           | ((uint64_t) p[3] << 24)
+                           | ((uint64_t) p[4] << 32)
+                           | ((uint64_t) p[5] << 40)
+                           | ((uint64_t) p[6] << 48);
+        for (int j = 0; j < 8; ++j) {
+            syms[g * 8 + j] = (uint8_t) ((b56 >> (7 * j)) & 0x7Fu);
+        }
+    }
+}
+
+static inline void georefine_tcvq256_decode_syms(
+        const uint8_t syms[64],
+        uint8_t init_st,
+        uint8_t rel_u8,
+        int k_in,
+        const float * GGML_RESTRICT cb_flat,
+        const float * GGML_RESTRICT rel_lut,
+        float * GGML_RESTRICT out128) {
+    const float gain = rel_lut[rel_u8];
+    uint32_t st = (uint32_t) init_st;
+    for (int t = 0; t < 64; ++t) {
+        const uint32_t s = (uint32_t) syms[t];
+        const uint32_t idx = (st << k_in) | s;
+        out128[2 * t + 0] = cb_flat[2 * idx + 0] * gain;
+        out128[2 * t + 1] = cb_flat[2 * idx + 1] * gain;
+        st = idx & 0xFFu;
+    }
+}
+
+#define DEFINE_DEQUANT_GEOREFINE_TCVQ256(KSYM, K_IN, BLK_T, UNPACK_FN, CB_OFF)                         \
+void dequantize_row_georefine_tcvq256_##KSYM(const BLK_T * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) { \
+    assert(k % QK_GEOREFINE_TCVQ256 == 0);                                                             \
+    const float * lut = ggml_georefine_tcvq256_get_lut_table();                                        \
+    const float * rel_lut = lut + GEOREFINE_TCVQ256_LUT_REL_OFF;                                       \
+    const float * cb_flat = lut + (CB_OFF);                                                            \
+    const int64_t nb = k / QK_GEOREFINE_TCVQ256;                                                       \
+    uint8_t syms[64];                                                                                  \
+    for (int64_t i = 0; i < nb; ++i) {                                                                 \
+        UNPACK_FN(x[i].qs, syms);                                                                      \
+        georefine_tcvq256_decode_syms(syms, x[i].init_st, x[i].rel_u8, (K_IN), cb_flat, rel_lut,       \
+                                      y + i * QK_GEOREFINE_TCVQ256);                                   \
+    }                                                                                                  \
+}
+
+DEFINE_DEQUANT_GEOREFINE_TCVQ256(k3, 3, block_georefine_tcvq256_k3, georefine_tcvq256_unpack_k3, GEOREFINE_TCVQ256_LUT_CB_K3_OFF)
+DEFINE_DEQUANT_GEOREFINE_TCVQ256(k4, 4, block_georefine_tcvq256_k4, georefine_tcvq256_unpack_k4, GEOREFINE_TCVQ256_LUT_CB_K4_OFF)
+DEFINE_DEQUANT_GEOREFINE_TCVQ256(k5, 5, block_georefine_tcvq256_k5, georefine_tcvq256_unpack_k5, GEOREFINE_TCVQ256_LUT_CB_K5_OFF)
+DEFINE_DEQUANT_GEOREFINE_TCVQ256(k6, 6, block_georefine_tcvq256_k6, georefine_tcvq256_unpack_k6, GEOREFINE_TCVQ256_LUT_CB_K6_OFF)
+DEFINE_DEQUANT_GEOREFINE_TCVQ256(k7, 7, block_georefine_tcvq256_k7, georefine_tcvq256_unpack_k7, GEOREFINE_TCVQ256_LUT_CB_K7_OFF)
+#undef DEFINE_DEQUANT_GEOREFINE_TCVQ256
 
 // ====================== "True" 2-bit (de)-quantization
 
@@ -6001,6 +6244,14 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_GEOREFINE_BW16:
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_georefine_bw16, data, nb);
+            } break;
+        case GGML_TYPE_GEOREFINE_TCVQ256_K3:
+        case GGML_TYPE_GEOREFINE_TCVQ256_K4:
+        case GGML_TYPE_GEOREFINE_TCVQ256_K5:
+        case GGML_TYPE_GEOREFINE_TCVQ256_K6:
+        case GGML_TYPE_GEOREFINE_TCVQ256_K7:
+            {
+                // All 256 rel_u8 and init_st byte values and bit-packed trellis symbols are valid.
             } break;
         case GGML_TYPE_IQ1_S:
             {

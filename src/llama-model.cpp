@@ -2193,6 +2193,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_tensors_hadamard();
 
+    post_load_data();
+
     return true;
 }
 
@@ -2650,6 +2652,47 @@ void llama_model_base::load_tensors_hadamard() {
 
     LLAMA_LOG_INFO("%s: loaded %zu Hadamard-folded weight(s) (%zu inverse-lookup) using %zu rotation(s) and %zu sign vector(s)\n",
             __func__, hdmd.rot.size() + hdmd.inv.size(), hdmd.inv.size(), rotations.size(), sign_tensors.size());
+}
+
+ggml_tensor * llama_model_base::create_sylvester_hadamard_tensor(uint32_t order, ggml_backend_buffer_type_t buft, const char * name) {
+    if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft)) {
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            buft = ggml_backend_dev_buffer_type(dev);
+        }
+    }
+    ggml_init_params params = {
+        /*.mem_size   =*/ ggml_tensor_overhead(),
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx { ggml_init(params) };
+    if (!ctx) {
+        throw std::runtime_error("failed to create Sylvester Hadamard context");
+    }
+    ggml_tensor * t = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, order, order);
+    ggml_set_name(t, name);
+
+    ggml_backend_buffer_ptr buf { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft) };
+    if (!buf) {
+        throw std::runtime_error(format("unable to allocate %s Sylvester Hadamard buffer", ggml_backend_buft_name(buft)));
+    }
+    ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    std::vector<float> data((size_t) order * order);
+    const float scale = 1.0f / sqrtf((float) order);
+    for (uint32_t r = 0; r < order; ++r) {
+        for (uint32_t c = 0; c < order; ++c) {
+            uint32_t p = r & c;
+            p ^= p >> 16; p ^= p >> 8; p ^= p >> 4; p ^= p >> 2; p ^= p >> 1;
+            data[(size_t) r * order + c] = (p & 1u) ? -scale : scale;
+        }
+    }
+    ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
+
+    std::vector<ggml_backend_buffer_ptr> bufs;
+    bufs.emplace_back(std::move(buf));
+    pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(bufs));
+    return t;
 }
 
 ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {

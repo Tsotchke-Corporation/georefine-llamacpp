@@ -4,6 +4,7 @@
 #include "getrows.cuh"
 #include "dequantize.cuh"
 #include "convert.cuh"
+#include "georefine-tcvq256.cuh"
 
 template<int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
 static __global__ void k_get_rows(
@@ -426,6 +427,24 @@ static void ggml_cuda_get_rows_switch_src0_type(
         case GGML_TYPE_GEOREFINE_BW16:
             get_rows_cuda_q<QK_GEOREFINE_BW16, 1, dequantize_georefine_bw16>(src0_d, src1_d, dst_d,
                 ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
+            break;
+        case GGML_TYPE_GEOREFINE_TCVQ256_K3:
+        case GGML_TYPE_GEOREFINE_TCVQ256_K4:
+        case GGML_TYPE_GEOREFINE_TCVQ256_K5:
+        case GGML_TYPE_GEOREFINE_TCVQ256_K6:
+        case GGML_TYPE_GEOREFINE_TCVQ256_K7:
+            if constexpr (std::is_same_v<dst_t, float>) {
+                get_rows_georefine_tcvq256_f32_cuda(src0_d, src0_type, src1_d, dst_d,
+                    ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
+            } else if constexpr (std::is_same_v<dst_t, half>) {
+                get_rows_georefine_tcvq256_f16_cuda(src0_d, src0_type, src1_d, dst_d,
+                    ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
+            } else if constexpr (std::is_same_v<dst_t, nv_bfloat16>) {
+                get_rows_georefine_tcvq256_bf16_cuda(src0_d, src0_type, src1_d, dst_d,
+                    ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
+            } else {
+                GGML_ABORT("%s: unsupported dst_t for tcvq256", __func__);
+            }
             break;
         default:
             GGML_ABORT("%s: unsupported src0 type: %s\n", __func__, ggml_type_name(src0_type));

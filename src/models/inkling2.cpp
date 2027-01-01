@@ -28,6 +28,9 @@ void llama_model_inkling2::load_arch_hparams(llama_model_loader & ml) {
     hparams.f_final_logit_softcapping = 0.0f;
     ml.get_key(LLM_KV_FINAL_LOGIT_SOFTCAPPING, hparams.f_final_logit_softcapping, false);
 
+    selenite_tcvq256 = false;
+    ml.get_key(LLM_KV_SELENITE_TCVQ256, selenite_tcvq256, false);
+
     // sliding window
     ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW,         hparams.n_swa);
     ml.get_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.is_swa_impl);
@@ -81,7 +84,7 @@ void llama_model_inkling2::load_arch_hparams(llama_model_loader & ml) {
     type = LLM_TYPE_UNKNOWN;
 }
 
-void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
+void llama_model_inkling2::load_arch_tensors(llama_model_loader & ml) {
     LLAMA_LOAD_LOCALS;
 
     if (hparams.n_vocab_unpadded != vocab.n_tokens()) {
@@ -100,6 +103,23 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
     prec_policy.set_acc(output, GGML_PREC_F32);
     output_norm      = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,      "weight"), {n_embd}, 0);
     output_res_query = create_tensor(tn(LLM_TENSOR_OUTPUT_RES_QUERY, "weight"), {n_embd}, TENSOR_NO_SCALE);
+
+    if (selenite_tcvq256) {
+        selenite_rel_lut = create_tensor(tn(LLM_TENSOR_SELENITE_TCVQ_REL_LUT, nullptr), {256}, TENSOR_NOT_REQUIRED | TENSOR_NO_SCALE);
+        const llm_tensor cb_enums[5] = {
+            LLM_TENSOR_SELENITE_TCVQ_CB_K3,
+            LLM_TENSOR_SELENITE_TCVQ_CB_K4,
+            LLM_TENSOR_SELENITE_TCVQ_CB_K5,
+            LLM_TENSOR_SELENITE_TCVQ_CB_K6,
+            LLM_TENSOR_SELENITE_TCVQ_CB_K7,
+        };
+        for (int ki = 0; ki < 5; ++ki) {
+            const int k_in = 3 + ki;
+            const int64_t n_entries = 256ll * (1ll << k_in);
+            selenite_cb[ki] = create_tensor(tn(cb_enums[ki], nullptr), {2, n_entries}, TENSOR_NOT_REQUIRED | TENSOR_NO_SCALE);
+        }
+        selenite_layers.resize(n_layer_phys());
+    }
 
     for (int i = 0; i < n_layer_phys(); ++i) {
         auto & layer = layers[i];
@@ -152,9 +172,101 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
         layer.ffn_norm         = create_tensor(tn(LLM_TENSOR_FFN_NORM,         "weight", i), {n_embd}, 0);
         layer.ffn_gate_inp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,     "weight", i), {n_embd, n_expert}, 0);
         layer.ffn_exp_probs_b  = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B,  "bias",   i), {n_expert}, TENSOR_NOT_REQUIRED);
-        layer.ffn_gate_up_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", i), {n_embd, 2*n_ff_exp, n_expert}, 0);
-        layer.ffn_down_exps    = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,    "weight", i), {n_ff_exp, n_embd, n_expert}, 0);
+        if (selenite_tcvq256) {
+            auto & sl = selenite_layers[i];
+            sl.w13_rms = create_tensor(tn(LLM_TENSOR_SELENITE_W13_RMS, nullptr, i), {2*n_ff_exp, n_expert}, TENSOR_NO_SCALE);
+            sl.w2_rms  = create_tensor(tn(LLM_TENSOR_SELENITE_W2_RMS,  nullptr, i), {n_embd,     n_expert}, TENSOR_NO_SCALE);
+            sl.w13_sr  = create_tensor(tn(LLM_TENSOR_SELENITE_W13_SR,  nullptr, i), {n_embd},               TENSOR_NOT_REQUIRED | TENSOR_NO_SCALE);
+            sl.w2_sr   = create_tensor(tn(LLM_TENSOR_SELENITE_W2_SR,   nullptr, i), {n_ff_exp,   n_expert}, TENSOR_NOT_REQUIRED | TENSOR_NO_SCALE);
+
+            auto load_buckets = [&](llm_tensor t_enum, llm_tensor id_enum, int64_t K_dim, int64_t M_dim,
+                                    std::vector<selenite_bucket> & out, bool & has_tcvq) {
+                for (int b = 0; b < SELENITE_MAX_BUCKETS; ++b) {
+                    const std::string w_name = tn(t_enum, "weight", i, b).str();
+                    const ggml_tensor * meta = ml.get_tensor_meta(w_name.c_str());
+                    if (meta == nullptr) {
+                        continue;
+                    }
+                    const int64_t n_b = meta->ne[2];
+                    if (n_b <= 0) {
+                        throw std::runtime_error(format("inkling2 selenite: empty bucket %s", w_name.c_str()));
+                    }
+                    selenite_bucket bkt;
+                    bkt.weight  = create_tensor(tn(t_enum, "weight", i, b), {K_dim, M_dim, n_b}, 0);
+                    bkt.id_map  = create_tensor(tn(id_enum, nullptr, i, b), {1, n_expert},       TENSOR_NO_SCALE);
+                    auto it_s   = w_scales.scale.find(bkt.weight);
+                    bkt.scale   = (it_s != w_scales.scale.end()) ? it_s->second : nullptr;
+                    bkt.is_tcvq = bkt.weight->type >= GGML_TYPE_GEOREFINE_TCVQ256_K3 &&
+                                  bkt.weight->type <= GGML_TYPE_GEOREFINE_TCVQ256_K7;
+                    if (bkt.is_tcvq) {
+                        has_tcvq = true;
+                    }
+                    out.push_back(bkt);
+                }
+            };
+
+            load_buckets(LLM_TENSOR_SELENITE_W13_BUCKET, LLM_TENSOR_SELENITE_W13_BUCKET_ID, n_embd,   2*n_ff_exp, sl.w13_buckets, sl.has_tcvq_w13);
+            load_buckets(LLM_TENSOR_SELENITE_W2_BUCKET,  LLM_TENSOR_SELENITE_W2_BUCKET_ID,  n_ff_exp, n_embd,     sl.w2_buckets,  sl.has_tcvq_w2);
+
+            if (sl.w13_buckets.empty() || sl.w2_buckets.empty()) {
+                throw std::runtime_error(format("inkling2 selenite: layer %d has no expert buckets", i));
+            }
+            if ((sl.has_tcvq_w13 && sl.w13_sr == nullptr) || (sl.has_tcvq_w2 && sl.w2_sr == nullptr)) {
+                throw std::runtime_error(format("inkling2 selenite: layer %d missing required QRNG sR sign tensor", i));
+            }
+        } else {
+            layer.ffn_gate_up_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", i), {n_embd, 2*n_ff_exp, n_expert}, 0);
+            layer.ffn_down_exps    = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,    "weight", i), {n_ff_exp, n_embd, n_expert}, 0);
+        }
     }
+}
+
+void llama_model_inkling2::post_load_data() {
+    if (!selenite_tcvq256) {
+        return;
+    }
+
+    if (selenite_rel_lut != nullptr) {
+        if (selenite_rel_lut->type != GGML_TYPE_F32 || ggml_nelements(selenite_rel_lut) != 256) {
+            throw std::runtime_error("inkling2 selenite: selenite.tcvq256.rel_u8_lut must be F32[256]");
+        }
+        std::vector<float> buf(256);
+        ggml_backend_tensor_get(selenite_rel_lut, buf.data(), 0, buf.size() * sizeof(float));
+        ggml_georefine_tcvq256_set_rel_u8_lut(buf.data(), buf.size());
+    }
+
+    for (int ki = 0; ki < 5; ++ki) {
+        if (selenite_cb[ki] == nullptr) {
+            continue;
+        }
+        const int k_in = 3 + ki;
+        const size_t n_floats = (size_t) 256 * ((size_t) 1 << k_in) * 2;
+        if (selenite_cb[ki]->type != GGML_TYPE_F32 || (size_t) ggml_nelements(selenite_cb[ki]) != n_floats) {
+            throw std::runtime_error(format("inkling2 selenite: cb_k%d must be F32[%zu]", k_in, n_floats));
+        }
+        std::vector<float> buf(n_floats);
+        ggml_backend_tensor_get(selenite_cb[ki], buf.data(), 0, n_floats * sizeof(float));
+        ggml_georefine_tcvq256_set_codebook(k_in, buf.data(), n_floats);
+    }
+
+    std::map<ggml_backend_buffer_type_t, ggml_tensor *> fwht_cache;
+    for (auto & sl : selenite_layers) {
+        if (!sl.has_tcvq_w13 && !sl.has_tcvq_w2) {
+            continue;
+        }
+        ggml_tensor * ref = sl.w13_sr ? sl.w13_sr : (sl.w2_sr ? sl.w2_sr : sl.w13_buckets[0].weight);
+        GGML_ASSERT(ref != nullptr && ref->buffer != nullptr);
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(ref->buffer);
+        auto it = fwht_cache.find(buft);
+        if (it == fwht_cache.end()) {
+            ggml_tensor * rot = create_sylvester_hadamard_tensor(128, buft, "selenite.fwht.128");
+            it = fwht_cache.emplace(buft, rot).first;
+        }
+        sl.fwht_128 = it->second;
+    }
+
+    LLAMA_LOG_INFO("%s: initialized Selenite v6 TCVQ256 mixed-rate MoE (%zu physical layers, %zu FWHT-128 rotation buffer(s))\n",
+            __func__, selenite_layers.size(), fwht_cache.size());
 }
 
 std::unique_ptr<llm_graph_context> llama_model_inkling2::build_arch_graph(const llm_graph_params & params) const {
@@ -270,6 +382,135 @@ ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tenso
     ggml_tensor * forget = ggml_tanh(ctx0, build_lora_mm(loop.ctrl_forget[ctrl], gate));
 
     return ggml_add(ctx0, ggml_sub(ctx0, cur, ggml_mul(ctx0, forget, cur)), ggml_mul(ctx0, gain, message));
+}
+
+ggml_tensor * llama_model_inkling2::graph::build_selenite_moe_ffn(ggml_tensor * cur, int il, int ip) {
+    const auto & m     = static_cast<const llama_model_inkling2 &>(model);
+    const auto & layer = model.layers[il];
+    const auto & sl    = m.selenite_layers[ip];
+
+    const int64_t n_expert      = hparams.n_expert;
+    const int64_t n_expert_used = hparams.n_expert_used(il);
+    const int64_t n_ff          = hparams.n_ff_exp(ip);
+
+    // 1. Exact Inkling2 sigmoid router + score correction bias + top-k + normalization
+    ggml_tensor * logits = build_lora_mm(layer.ffn_gate_inp, cur); // [n_expert, n_tokens]
+    cb(logits, "ffn_moe_logits", il);
+
+    ggml_tensor * probs = ggml_sigmoid(ctx0, logits);
+    cb(probs, "ffn_moe_probs", il);
+
+    ggml_tensor * selection_probs = probs;
+    if (layer.ffn_exp_probs_b != nullptr) {
+        selection_probs = ggml_add(ctx0, probs, layer.ffn_exp_probs_b);
+        cb(selection_probs, "ffn_moe_probs_biased", il);
+    }
+
+    ggml_tensor * selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens] I32
+    cb(selected_experts, "ffn_moe_topk", il);
+
+    ggml_tensor * weights = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, probs, 1, n_expert, n_tokens), selected_experts); // [1, n_expert_used, n_tokens]
+    cb(weights, "ffn_moe_weights", il);
+
+    weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
+    ggml_tensor * weights_sum = ggml_sum_rows(ctx0, weights);
+    weights_sum = ggml_scale_bias(ctx0, weights_sum, 1.0f, hparams.expert_weights_norm_eps);
+    weights = ggml_div(ctx0, weights, weights_sum);
+    weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens);
+    if (hparams.expert_weights_scale != 0.0f && hparams.expert_weights_scale != 1.0f) {
+        weights = ggml_scale(ctx0, weights, hparams.expert_weights_scale);
+    }
+    cb(weights, "ffn_moe_weights_scaled", il);
+    ggml_build_forward_expand(gf, weights);
+    ggml_build_forward_expand(gf, cur);
+
+    ggml_tensor * ids_cont = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx0, selected_experts);
+    ggml_tensor * ids_flat = ggml_reshape_1d(ctx0, ids_cont, n_expert_used * n_tokens);
+
+    ggml_tensor * fwht_128 = sl.fwht_128;
+    if ((sl.has_tcvq_w13 || sl.has_tcvq_w2) && fwht_128 == nullptr) {
+        // ml.no_alloc dry-run graph sizing (llama_params_fit): provide matching [128, 128] shape
+        fwht_128 = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 128, 128);
+    }
+
+    // 2. w13 (gate_up) mixed-rate bucket dispatch (TCVQ256 k3..k7 + native NVFP4 + Q8_0/Q6_K)
+    ggml_tensor * cur_3d     = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
+    ggml_tensor * cur_rot_3d = nullptr;
+    if (sl.has_tcvq_w13) {
+        ggml_tensor * x_signed = ggml_mul(ctx0, cur, sl.w13_sr);
+        ggml_tensor * x_rot    = llama_mul_mat_hadamard(ctx0, x_signed, fwht_128);
+        cur_rot_3d = ggml_reshape_3d(ctx0, x_rot, n_embd, 1, n_tokens);
+    }
+
+    ggml_tensor * gate_up = nullptr;
+    for (const auto & bkt : sl.w13_buckets) {
+        ggml_tensor * b_ids = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, bkt.id_map, ids_flat), n_expert_used, n_tokens);
+        ggml_tensor * b_out = ggml_mul_mat_id_ext(ctx0, bkt.weight, bkt.is_tcvq ? cur_rot_3d : cur_3d, b_ids, bkt.scale, nullptr);
+        if (bkt.weight->type == GGML_TYPE_NVFP4) {
+            ggml_prec_set_acc(b_out, GGML_PREC_BF16);
+        }
+        gate_up = gate_up ? ggml_add(ctx0, gate_up, b_out) : b_out;
+    }
+
+    ggml_tensor * rms13 = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, sl.w13_rms, ids_flat), 2*n_ff, n_expert_used, n_tokens);
+    gate_up = ggml_mul(ctx0, gate_up, rms13);
+    cb(gate_up, "ffn_moe_gate_up", il);
+
+    // 3. Exact SiTU-GLU activation
+    ggml_tensor * gate = ggml_view_3d(ctx0, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], 0);
+    ggml_tensor * up   = ggml_view_3d(ctx0, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], n_ff * gate_up->nb[0]);
+    const float beta = hparams.situ_beta;
+    const float lb   = hparams.situ_linear_beta;
+    ggml_tensor * act = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, gate, 1.0f/beta)), beta);
+    act = ggml_mul(ctx0, act, ggml_sigmoid(ctx0, gate));
+    if (lb > 0.0f) {
+        up = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, up, 1.0f/lb)), lb);
+    }
+    act = ggml_mul(ctx0, act, up);
+    cb(act, "ffn_moe_situ", il);
+
+    // 4. w2 (down) mixed-rate bucket dispatch
+    ggml_tensor * act_rot = nullptr;
+    if (sl.has_tcvq_w2) {
+        ggml_tensor * sr2        = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, sl.w2_sr, ids_flat), n_ff, n_expert_used, n_tokens);
+        ggml_tensor * act_signed = ggml_mul(ctx0, act, sr2);
+        act_rot = llama_mul_mat_hadamard(ctx0, act_signed, fwht_128);
+    }
+
+    ggml_tensor * experts = nullptr;
+    for (const auto & bkt : sl.w2_buckets) {
+        ggml_tensor * b_ids = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, bkt.id_map, ids_flat), n_expert_used, n_tokens);
+        ggml_tensor * b_out = ggml_mul_mat_id_ext(ctx0, bkt.weight, bkt.is_tcvq ? act_rot : act, b_ids, bkt.scale, nullptr);
+        if (bkt.weight->type == GGML_TYPE_NVFP4) {
+            ggml_prec_set_acc(b_out, GGML_PREC_BF16);
+        }
+        experts = experts ? ggml_add(ctx0, experts, b_out) : b_out;
+    }
+
+    ggml_tensor * rms2 = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, sl.w2_rms, ids_flat), n_embd, n_expert_used, n_tokens);
+    experts = ggml_mul(ctx0, experts, rms2);
+    cb(experts, "ffn_moe_down", il);
+
+    // 5. Weighted reduction across top-k active experts
+    experts = ggml_mul(ctx0, experts, weights);
+    cb(experts, "ffn_moe_weighted", il);
+    ggml_build_forward_expand(gf, experts);
+
+    ggml_tensor * cur_experts[LLAMA_MAX_EXPERTS] = { nullptr };
+    for (int64_t i = 0; i < n_expert_used; ++i) {
+        cur_experts[i] = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], i * experts->nb[1]);
+        ggml_build_forward_expand(gf, cur_experts[i]);
+    }
+    ggml_tensor * moe_out = cur_experts[0];
+    for (int64_t i = 1; i < n_expert_used; ++i) {
+        moe_out = ggml_add(ctx0, moe_out, cur_experts[i]);
+        ggml_build_forward_expand(gf, moe_out);
+    }
+    if (n_expert_used == 1) {
+        moe_out = ggml_cont(ctx0, moe_out);
+    }
+    cb(moe_out, "ffn_moe_out", il);
+    return moe_out;
 }
 
 ggml_tensor * llama_model_inkling2::graph::build_inputs() {
@@ -419,20 +660,24 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     }
     cur = build_norm(cur, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
 
-    cur = build_moe_ffn(cur,
-            layer.ffn_gate_inp,
-            nullptr,
-            nullptr,
-            layer.ffn_down_exps,
-            layer.ffn_exp_probs_b,
-            hparams.n_expert,
-            hparams.n_expert_used(il),
-            LLM_FFN_SITU, true,
-            hparams.expert_weights_scale,
-            LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID,
-            il,
-            nullptr,
-            layer.ffn_gate_up_exps);
+    if (static_cast<const llama_model_inkling2 &>(model).selenite_tcvq256) {
+        cur = build_selenite_moe_ffn(cur, il, ip);
+    } else {
+        cur = build_moe_ffn(cur,
+                layer.ffn_gate_inp,
+                nullptr,
+                nullptr,
+                layer.ffn_down_exps,
+                layer.ffn_exp_probs_b,
+                hparams.n_expert,
+                hparams.n_expert_used(il),
+                LLM_FFN_SITU, true,
+                hparams.expert_weights_scale,
+                LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID,
+                il,
+                nullptr,
+                layer.ffn_gate_up_exps);
+    }
 
     cur = convolve(cur, layer.ffn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa + n_embd);
     cb(cur, "ffn_out", il);

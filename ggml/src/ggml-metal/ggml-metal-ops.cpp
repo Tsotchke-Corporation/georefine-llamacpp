@@ -1280,6 +1280,9 @@ int ggml_metal_op_get_rows(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
+    if (op->src[0]->type >= GGML_TYPE_GEOREFINE_TCVQ256_K3 && op->src[0]->type <= GGML_TYPE_GEOREFINE_TCVQ256_K7) {
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_device_get_tcvq256_lut_buffer(ctx->dev), 4);
+    }
 
     ggml_metal_encoder_dispatch_threadgroups(enc, nw0*ne10, ne11, ne12, nth, 1, 1);
 
@@ -2458,6 +2461,9 @@ int ggml_metal_op_cpy(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         2);
+    if (op->src[0]->type >= GGML_TYPE_GEOREFINE_TCVQ256_K3 && op->src[0]->type <= GGML_TYPE_GEOREFINE_TCVQ256_K7) {
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_device_get_tcvq256_lut_buffer(ctx->dev), 3);
+    }
 
     ggml_metal_encoder_dispatch_threadgroups(enc, nw0*(ne01 + nrptg - 1)/nrptg, ne02, ne03, nth, nrptg, 1);
 
@@ -2755,6 +2761,9 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
+    if (op->src[0]->type >= GGML_TYPE_GEOREFINE_TCVQ256_K3 && op->src[0]->type <= GGML_TYPE_GEOREFINE_TCVQ256_K7) {
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_device_get_tcvq256_lut_buffer(ctx->dev), 4);
+    }
 
     ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
@@ -3240,6 +3249,9 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer(enc, bid_src1, 2);
         ggml_metal_encoder_set_buffer(enc, bid_dst,  3);
         ggml_metal_encoder_set_buffer(enc, bid_src2, 4);
+        if (op->src[0]->type >= GGML_TYPE_GEOREFINE_TCVQ256_K3 && op->src[0]->type <= GGML_TYPE_GEOREFINE_TCVQ256_K7) {
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_device_get_tcvq256_lut_buffer(ctx->dev), 5);
+        }
 
         const int64_t _ne1 = 1;
         const int64_t ne123 = ne20*ne21;

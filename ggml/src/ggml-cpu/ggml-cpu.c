@@ -449,6 +449,36 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .vec_dot_type             = GGML_TYPE_F32,
         .nrows                    = 1,
     },
+    [GGML_TYPE_GEOREFINE_TCVQ256_K3] = {
+        .from_float               = NULL,
+        .vec_dot                  = ggml_vec_dot_georefine_tcvq256_k3_f32,
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_GEOREFINE_TCVQ256_K4] = {
+        .from_float               = NULL,
+        .vec_dot                  = ggml_vec_dot_georefine_tcvq256_k4_f32,
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_GEOREFINE_TCVQ256_K5] = {
+        .from_float               = NULL,
+        .vec_dot                  = ggml_vec_dot_georefine_tcvq256_k5_f32,
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_GEOREFINE_TCVQ256_K6] = {
+        .from_float               = NULL,
+        .vec_dot                  = ggml_vec_dot_georefine_tcvq256_k6_f32,
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_GEOREFINE_TCVQ256_K7] = {
+        .from_float               = NULL,
+        .vec_dot                  = ggml_vec_dot_georefine_tcvq256_k7_f32,
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
     [GGML_TYPE_I32] = {
         .from_float               = (ggml_from_float_t) ggml_cpu_fp32_to_i32,
     },

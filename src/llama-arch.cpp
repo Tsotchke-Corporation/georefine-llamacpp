@@ -543,6 +543,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_PRISM_HADAMARD_INVERSE_WEIGHT_NAMES, "prism.hadamard.inverse_weight_names" },
     { LLM_KV_PRISM_HADAMARD_GDN_V_GROUPED,        "prism.hadamard.gdn_v_grouped"        },
     { LLM_KV_GEOREFINE_KRONECKER_WEIGHT_NAMES,    "georefine.focal.kronecker_weight_names" },
+    { LLM_KV_SELENITE_TCVQ256,                    "selenite.tcvq256"                    },
 
     // deprecated
     { LLM_KV_TOKENIZER_PREFIX_ID, "tokenizer.ggml.prefix_token_id" },
@@ -978,6 +979,20 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
     { LLM_TENSOR_ATTN_V_GATE,                            "blk.%d.attn_v_gate" },
     { LLM_TENSOR_ATTN_V_EXPS,                            "blk.%d.attn_v_exps" },
     { LLM_TENSOR_OUTPUT_LEXICAL,                         "output" },
+    { LLM_TENSOR_SELENITE_TCVQ_REL_LUT,                  "selenite.tcvq256.rel_u8_lut" },
+    { LLM_TENSOR_SELENITE_TCVQ_CB_K3,                    "selenite.tcvq256.cb_k3" },
+    { LLM_TENSOR_SELENITE_TCVQ_CB_K4,                    "selenite.tcvq256.cb_k4" },
+    { LLM_TENSOR_SELENITE_TCVQ_CB_K5,                    "selenite.tcvq256.cb_k5" },
+    { LLM_TENSOR_SELENITE_TCVQ_CB_K6,                    "selenite.tcvq256.cb_k6" },
+    { LLM_TENSOR_SELENITE_TCVQ_CB_K7,                    "selenite.tcvq256.cb_k7" },
+    { LLM_TENSOR_SELENITE_W13_BUCKET,                    "blk.%d.selenite_w13_b%d" },
+    { LLM_TENSOR_SELENITE_W2_BUCKET,                     "blk.%d.selenite_w2_b%d" },
+    { LLM_TENSOR_SELENITE_W13_BUCKET_ID,                 "blk.%d.selenite_w13_b%d.id_map" },
+    { LLM_TENSOR_SELENITE_W2_BUCKET_ID,                  "blk.%d.selenite_w2_b%d.id_map" },
+    { LLM_TENSOR_SELENITE_W13_RMS,                       "blk.%d.selenite_w13_rms" },
+    { LLM_TENSOR_SELENITE_W2_RMS,                        "blk.%d.selenite_w2_rms" },
+    { LLM_TENSOR_SELENITE_W13_SR,                        "blk.%d.selenite_w13_sr" },
+    { LLM_TENSOR_SELENITE_W2_SR,                         "blk.%d.selenite_w2_sr" },
 };
 
 // declare information about the model weight tensors:
@@ -1425,6 +1440,20 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
     {LLM_TENSOR_ATTN_V_GATE,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_ATTN_V_EXPS,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
     {LLM_TENSOR_OUTPUT_LEXICAL,             {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_GET_ROWS}},
+    {LLM_TENSOR_SELENITE_TCVQ_REL_LUT,      {LLM_TENSOR_LAYER_INPUT,     GGML_OP_MUL}},
+    {LLM_TENSOR_SELENITE_TCVQ_CB_K3,        {LLM_TENSOR_LAYER_INPUT,     GGML_OP_MUL}},
+    {LLM_TENSOR_SELENITE_TCVQ_CB_K4,        {LLM_TENSOR_LAYER_INPUT,     GGML_OP_MUL}},
+    {LLM_TENSOR_SELENITE_TCVQ_CB_K5,        {LLM_TENSOR_LAYER_INPUT,     GGML_OP_MUL}},
+    {LLM_TENSOR_SELENITE_TCVQ_CB_K6,        {LLM_TENSOR_LAYER_INPUT,     GGML_OP_MUL}},
+    {LLM_TENSOR_SELENITE_TCVQ_CB_K7,        {LLM_TENSOR_LAYER_INPUT,     GGML_OP_MUL}},
+    {LLM_TENSOR_SELENITE_W13_BUCKET,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
+    {LLM_TENSOR_SELENITE_W2_BUCKET,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
+    {LLM_TENSOR_SELENITE_W13_BUCKET_ID,     {LLM_TENSOR_LAYER_REPEATING, GGML_OP_GET_ROWS}},
+    {LLM_TENSOR_SELENITE_W2_BUCKET_ID,      {LLM_TENSOR_LAYER_REPEATING, GGML_OP_GET_ROWS}},
+    {LLM_TENSOR_SELENITE_W13_RMS,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_GET_ROWS}},
+    {LLM_TENSOR_SELENITE_W2_RMS,            {LLM_TENSOR_LAYER_REPEATING, GGML_OP_GET_ROWS}},
+    {LLM_TENSOR_SELENITE_W13_SR,            {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_SELENITE_W2_SR,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_GET_ROWS}},
 };
 
 LLM_KV::LLM_KV(llm_arch arch, const char * suffix) : arch(arch), suffix(suffix) {}

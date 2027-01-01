@@ -478,7 +478,12 @@ static ggml_type fallback_type_for(const ggml_type target_type) {
         case GGML_TYPE_GEOREFINE_E8_13B:
         case GGML_TYPE_GEOREFINE_E8_14B:
         case GGML_TYPE_GEOREFINE_E8_12B_2S:
-        case GGML_TYPE_GEOREFINE_BW16: return GGML_TYPE_Q4_0;
+        case GGML_TYPE_GEOREFINE_BW16:
+        case GGML_TYPE_GEOREFINE_TCVQ256_K3:
+        case GGML_TYPE_GEOREFINE_TCVQ256_K4:
+        case GGML_TYPE_GEOREFINE_TCVQ256_K5:
+        case GGML_TYPE_GEOREFINE_TCVQ256_K6:
+        case GGML_TYPE_GEOREFINE_TCVQ256_K7: return GGML_TYPE_Q4_0;
         case GGML_TYPE_Q4_K:   return GGML_TYPE_Q5_0;
         case GGML_TYPE_Q5_K:   return GGML_TYPE_Q5_1;
         case GGML_TYPE_Q6_K:   return GGML_TYPE_Q8_0;

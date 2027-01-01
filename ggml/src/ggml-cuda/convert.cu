@@ -5,6 +5,7 @@
 #include "common-math.cuh"
 #include "convert.cuh"
 #include "dequantize.cuh"
+#include "georefine-tcvq256.cuh"
 
 #include <cstdint>
 
@@ -628,6 +629,16 @@ to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type) {
             return dequantize_row_georefine_e8_12b_2s_cuda;
         case GGML_TYPE_GEOREFINE_BW16:
             return dequantize_block_cont_cuda<QK_GEOREFINE_BW16, 1, dequantize_georefine_bw16>;
+        case GGML_TYPE_GEOREFINE_TCVQ256_K3:
+            return dequantize_row_georefine_tcvq256_k3_bf16_cuda;
+        case GGML_TYPE_GEOREFINE_TCVQ256_K4:
+            return dequantize_row_georefine_tcvq256_k4_bf16_cuda;
+        case GGML_TYPE_GEOREFINE_TCVQ256_K5:
+            return dequantize_row_georefine_tcvq256_k5_bf16_cuda;
+        case GGML_TYPE_GEOREFINE_TCVQ256_K6:
+            return dequantize_row_georefine_tcvq256_k6_bf16_cuda;
+        case GGML_TYPE_GEOREFINE_TCVQ256_K7:
+            return dequantize_row_georefine_tcvq256_k7_bf16_cuda;
         case GGML_TYPE_F8_E4M3:
             return convert_unary_cont_cuda<ggml_fp8_e4m3_t>;
         case GGML_TYPE_F32:
@@ -698,6 +709,16 @@ to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type) {
             return dequantize_row_georefine_e8_12b_2s_cuda;
         case GGML_TYPE_GEOREFINE_BW16:
             return dequantize_block_cont_cuda<QK_GEOREFINE_BW16, 1, dequantize_georefine_bw16>;
+        case GGML_TYPE_GEOREFINE_TCVQ256_K3:
+            return dequantize_row_georefine_tcvq256_k3_f16_cuda;
+        case GGML_TYPE_GEOREFINE_TCVQ256_K4:
+            return dequantize_row_georefine_tcvq256_k4_f16_cuda;
+        case GGML_TYPE_GEOREFINE_TCVQ256_K5:
+            return dequantize_row_georefine_tcvq256_k5_f16_cuda;
+        case GGML_TYPE_GEOREFINE_TCVQ256_K6:
+            return dequantize_row_georefine_tcvq256_k6_f16_cuda;
+        case GGML_TYPE_GEOREFINE_TCVQ256_K7:
+            return dequantize_row_georefine_tcvq256_k7_f16_cuda;
         case GGML_TYPE_F8_E4M3:
             return convert_unary_cont_cuda<ggml_fp8_e4m3_t>;
         case GGML_TYPE_F32:
@@ -765,6 +786,16 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
             return dequantize_row_georefine_e8_12b_2s_cuda;
         case GGML_TYPE_GEOREFINE_BW16:
             return dequantize_block_cont_cuda<QK_GEOREFINE_BW16, 1, dequantize_georefine_bw16>;
+        case GGML_TYPE_GEOREFINE_TCVQ256_K3:
+            return dequantize_row_georefine_tcvq256_k3_f32_cuda;
+        case GGML_TYPE_GEOREFINE_TCVQ256_K4:
+            return dequantize_row_georefine_tcvq256_k4_f32_cuda;
+        case GGML_TYPE_GEOREFINE_TCVQ256_K5:
+            return dequantize_row_georefine_tcvq256_k5_f32_cuda;
+        case GGML_TYPE_GEOREFINE_TCVQ256_K6:
+            return dequantize_row_georefine_tcvq256_k6_f32_cuda;
+        case GGML_TYPE_GEOREFINE_TCVQ256_K7:
+            return dequantize_row_georefine_tcvq256_k7_f32_cuda;
         case GGML_TYPE_F8_E4M3:
             return convert_unary_cont_cuda<ggml_fp8_e4m3_t>;
         case GGML_TYPE_F16:
@@ -793,6 +824,16 @@ to_fp16_nc_cuda_t ggml_get_to_fp16_nc_cuda(ggml_type type) {
             return dequantize_block_cuda<QK2_0, QR2_0, dequantize_q2_0>;
         case GGML_TYPE_GEOREFINE_BW16:
             return dequantize_block_cuda<QK_GEOREFINE_BW16, 1, dequantize_georefine_bw16>;
+        case GGML_TYPE_GEOREFINE_TCVQ256_K3:
+            return dequantize_nc_georefine_tcvq256_k3_f16_cuda;
+        case GGML_TYPE_GEOREFINE_TCVQ256_K4:
+            return dequantize_nc_georefine_tcvq256_k4_f16_cuda;
+        case GGML_TYPE_GEOREFINE_TCVQ256_K5:
+            return dequantize_nc_georefine_tcvq256_k5_f16_cuda;
+        case GGML_TYPE_GEOREFINE_TCVQ256_K6:
+            return dequantize_nc_georefine_tcvq256_k6_f16_cuda;
+        case GGML_TYPE_GEOREFINE_TCVQ256_K7:
+            return dequantize_nc_georefine_tcvq256_k7_f16_cuda;
         case GGML_TYPE_Q4_0:
             return dequantize_block_cuda<QK4_0, QR4_0, dequantize_q4_0>;
         case GGML_TYPE_Q4_1:
@@ -822,6 +863,16 @@ to_bf16_nc_cuda_t ggml_get_to_bf16_nc_cuda(ggml_type type) {
             return dequantize_block_cuda<QK2_0, QR2_0, dequantize_q2_0>;
         case GGML_TYPE_GEOREFINE_BW16:
             return dequantize_block_cuda<QK_GEOREFINE_BW16, 1, dequantize_georefine_bw16>;
+        case GGML_TYPE_GEOREFINE_TCVQ256_K3:
+            return dequantize_nc_georefine_tcvq256_k3_bf16_cuda;
+        case GGML_TYPE_GEOREFINE_TCVQ256_K4:
+            return dequantize_nc_georefine_tcvq256_k4_bf16_cuda;
+        case GGML_TYPE_GEOREFINE_TCVQ256_K5:
+            return dequantize_nc_georefine_tcvq256_k5_bf16_cuda;
+        case GGML_TYPE_GEOREFINE_TCVQ256_K6:
+            return dequantize_nc_georefine_tcvq256_k6_bf16_cuda;
+        case GGML_TYPE_GEOREFINE_TCVQ256_K7:
+            return dequantize_nc_georefine_tcvq256_k7_bf16_cuda;
         case GGML_TYPE_Q4_0:
             return dequantize_block_cuda<QK4_0, QR4_0, dequantize_q4_0>;
         case GGML_TYPE_Q4_1:
@@ -851,6 +902,16 @@ to_fp32_nc_cuda_t ggml_get_to_fp32_nc_cuda(ggml_type type) {
             return dequantize_block_cuda<QK2_0, QR2_0, dequantize_q2_0>;
         case GGML_TYPE_GEOREFINE_BW16:
             return dequantize_block_cuda<QK_GEOREFINE_BW16, 1, dequantize_georefine_bw16>;
+        case GGML_TYPE_GEOREFINE_TCVQ256_K3:
+            return dequantize_nc_georefine_tcvq256_k3_f32_cuda;
+        case GGML_TYPE_GEOREFINE_TCVQ256_K4:
+            return dequantize_nc_georefine_tcvq256_k4_f32_cuda;
+        case GGML_TYPE_GEOREFINE_TCVQ256_K5:
+            return dequantize_nc_georefine_tcvq256_k5_f32_cuda;
+        case GGML_TYPE_GEOREFINE_TCVQ256_K6:
+            return dequantize_nc_georefine_tcvq256_k6_f32_cuda;
+        case GGML_TYPE_GEOREFINE_TCVQ256_K7:
+            return dequantize_nc_georefine_tcvq256_k7_f32_cuda;
         case GGML_TYPE_Q4_0:
             return dequantize_block_cuda<QK4_0, QR4_0, dequantize_q4_0>;
         case GGML_TYPE_Q4_1:

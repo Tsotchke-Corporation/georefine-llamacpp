@@ -3696,6 +3696,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_GEOREFINE_E8_14B:
                     case GGML_TYPE_GEOREFINE_E8_12B_2S:
                     case GGML_TYPE_GEOREFINE_BW16:
+                    case GGML_TYPE_GEOREFINE_TCVQ256_K3:
+                    case GGML_TYPE_GEOREFINE_TCVQ256_K4:
+                    case GGML_TYPE_GEOREFINE_TCVQ256_K5:
+                    case GGML_TYPE_GEOREFINE_TCVQ256_K6:
+                    case GGML_TYPE_GEOREFINE_TCVQ256_K7:
                     case GGML_TYPE_BF16:
                         return true;
                     default:
@@ -3736,6 +3741,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_GEOREFINE_E8_14B:
                     case GGML_TYPE_GEOREFINE_E8_12B_2S:
                     case GGML_TYPE_GEOREFINE_BW16:
+                    case GGML_TYPE_GEOREFINE_TCVQ256_K3:
+                    case GGML_TYPE_GEOREFINE_TCVQ256_K4:
+                    case GGML_TYPE_GEOREFINE_TCVQ256_K5:
+                    case GGML_TYPE_GEOREFINE_TCVQ256_K6:
+                    case GGML_TYPE_GEOREFINE_TCVQ256_K7:
                         return true;
                     case GGML_TYPE_IQ4_NL:
                     case GGML_TYPE_MXFP4:

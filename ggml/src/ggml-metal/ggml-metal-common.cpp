@@ -32,7 +32,14 @@ bool ggml_metal_op_mul_mat_use_fwht(const struct ggml_tensor * op, size_t max_tg
            ggml_metal_fwht_supported_size(op->src[1]->ne[0], max_tg_mem);
 }
 
+static bool ggml_type_is_georefine_tcvq256_metal(enum ggml_type type) {
+    return type >= GGML_TYPE_GEOREFINE_TCVQ256_K3 && type <= GGML_TYPE_GEOREFINE_TCVQ256_K7;
+}
+
 bool ggml_metal_op_mul_mat_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm) {
+    if (ggml_type_is_georefine_tcvq256_metal(op->src[0]->type)) {
+        return false;
+    }
     const int64_t ne00 = op->src[0]->ne[0];
     const int64_t ne11 = op->src[1]->ne[1];
 
@@ -42,6 +49,9 @@ bool ggml_metal_op_mul_mat_use_mm(const struct ggml_tensor * op, bool has_simdgr
 }
 
 bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm) {
+    if (ggml_type_is_georefine_tcvq256_metal(op->src[0]->type)) {
+        return false;
+    }
     const int64_t ne00 = op->src[0]->ne[0];
     const int64_t ne02 = op->src[0]->ne[2];
     const int64_t ne21 = op->src[2]->ne[1];

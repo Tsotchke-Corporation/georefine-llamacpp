@@ -3803,6 +3803,178 @@ kernel void kernel_mul_mv_georefine_bw16_f32(
     kernel_mul_mv_georefine_bw16_f32_impl<N_R0_GEOREFINE_BW16, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
 }
 
+template<int nr0, int k_in, int cb_off, typename block_q, typename args_t>
+void kernel_mul_mv_georefine_tcvq256_f32_impl(
+        args_t args,
+        device const char  * src0,
+        device const char  * src1,
+        device       char  * dst,
+        device const float * tcvq_lut,
+        uint3  tgpig,
+        ushort tiisg,
+        ushort sgitg) {
+    const short NSG = FC_mul_mv_nsg;
+    const int nb = args.ne00 / QK_GEOREFINE_TCVQ256;
+    const int r0 = tgpig.x;
+    const int r1 = tgpig.y;
+    const int im = tgpig.z;
+    const int first_row = (r0 * NSG + sgitg) * nr0;
+
+    const uint i12 = im % FC_mul_mv_ne12;
+    const uint i13 = im / FC_mul_mv_ne12;
+    const uint64_t offset1 = (uint64_t) r1 * args.nb11 + (uint64_t) i12 * args.nb12 + (uint64_t) i13 * args.nb13;
+    device const float4 * yb4 = (device const float4 *) (src1 + offset1);
+
+    const uint64_t base_off0 = (uint64_t) (i12 / FC_mul_mv_r2) * args.nb02 + (uint64_t) (i13 / FC_mul_mv_r3) * args.nb03;
+    device const char * row_base = src0 + base_off0;
+
+    device const float  * rel_lut = tcvq_lut + GEOREFINE_TCVQ256_LUT_REL_OFF;
+    device const float2 * cb2     = (device const float2 *) (tcvq_lut + cb_off);
+
+    float sumf[nr0] = { 0.f };
+    const int t0 = (int) tiisg * 2;
+
+    for (int ib = 0; ib < nb; ++ib) {
+        const float4 yv = yb4[ib * 32 + tiisg];
+        for (short row = 0; row < nr0; ++row) {
+            const int r = min(first_row + row, args.ne01 - 1);
+            device const block_q & xb = ((device const block_q *) (row_base + (uint64_t) r * args.nb01))[ib];
+            const uint s0 = georefine_tcvq256_extract_sym<k_in>(xb.qs, t0);
+            const uint s1 = georefine_tcvq256_extract_sym<k_in>(xb.qs, t0 + 1);
+            uint st0;
+            if (k_in == 3) {
+                if (tiisg == 0) {
+                    st0 = (uint) xb.init_st;
+                } else if (tiisg == 1) {
+                    const uint sm2 = georefine_tcvq256_extract_sym<3>(xb.qs, 0);
+                    const uint sm1 = georefine_tcvq256_extract_sym<3>(xb.qs, 1);
+                    st0 = (((uint) xb.init_st << 6) | (sm2 << 3) | sm1) & 0xFFu;
+                } else {
+                    const uint sm3 = georefine_tcvq256_extract_sym<3>(xb.qs, t0 - 3);
+                    const uint sm2 = georefine_tcvq256_extract_sym<3>(xb.qs, t0 - 2);
+                    const uint sm1 = georefine_tcvq256_extract_sym<3>(xb.qs, t0 - 1);
+                    st0 = ((sm3 << 6) | (sm2 << 3) | sm1) & 0xFFu;
+                }
+            } else {
+                if (tiisg == 0) {
+                    st0 = (uint) xb.init_st;
+                } else {
+                    const uint sm2 = georefine_tcvq256_extract_sym<k_in>(xb.qs, t0 - 2);
+                    const uint sm1 = georefine_tcvq256_extract_sym<k_in>(xb.qs, t0 - 1);
+                    st0 = ((sm2 << k_in) | sm1) & 0xFFu;
+                }
+            }
+            const uint idx0 = (st0 << k_in) | s0;
+            const uint st1  = idx0 & 0xFFu;
+            const uint idx1 = (st1 << k_in) | s1;
+            const float2 c0 = cb2[idx0];
+            const float2 c1 = cb2[idx1];
+            const float dot4 = fma(c0.x, yv.x, fma(c0.y, yv.y, fma(c1.x, yv.z, c1.y * yv.w)));
+            sumf[row] += rel_lut[xb.rel_u8] * dot4;
+        }
+    }
+
+    device float * dst_f32 = (device float *) dst + (uint64_t) im * args.ne0 * args.ne1 + (uint64_t) r1 * args.ne0;
+    for (short row = 0; row < nr0; ++row) {
+        const float tot = simd_sum(sumf[row]);
+        if (tiisg == 0 && first_row + row < args.ne01) {
+            dst_f32[first_row + row] = tot;
+        }
+    }
+}
+
+template<int k_in, int cb_off, typename block_q>
+kernel void kernel_mul_mv_georefine_tcvq256_f32(
+        constant ggml_metal_kargs_mul_mv & args [[buffer(0)]],
+        device const char  * src0     [[buffer(1)]],
+        device const char  * src1     [[buffer(2)]],
+        device       char  * dst      [[buffer(3)]],
+        device const float * tcvq_lut [[buffer(4)]],
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    kernel_mul_mv_georefine_tcvq256_f32_impl<N_R0_GEOREFINE_TCVQ256, k_in, cb_off, block_q, constant ggml_metal_kargs_mul_mv &>(
+        args, src0, src1, dst, tcvq_lut, tgpig, tiisg, sgitg);
+}
+
+typedef decltype(kernel_mul_mv_georefine_tcvq256_f32<3, GEOREFINE_TCVQ256_LUT_CB_K3_OFF, block_georefine_tcvq256_k3>) mul_mv_tcvq256_t;
+
+template [[host_name("kernel_mul_mv_georefine_tcvq256_k3_f32")]] kernel mul_mv_tcvq256_t kernel_mul_mv_georefine_tcvq256_f32<3, GEOREFINE_TCVQ256_LUT_CB_K3_OFF, block_georefine_tcvq256_k3>;
+template [[host_name("kernel_mul_mv_georefine_tcvq256_k4_f32")]] kernel mul_mv_tcvq256_t kernel_mul_mv_georefine_tcvq256_f32<4, GEOREFINE_TCVQ256_LUT_CB_K4_OFF, block_georefine_tcvq256_k4>;
+template [[host_name("kernel_mul_mv_georefine_tcvq256_k5_f32")]] kernel mul_mv_tcvq256_t kernel_mul_mv_georefine_tcvq256_f32<5, GEOREFINE_TCVQ256_LUT_CB_K5_OFF, block_georefine_tcvq256_k5>;
+template [[host_name("kernel_mul_mv_georefine_tcvq256_k6_f32")]] kernel mul_mv_tcvq256_t kernel_mul_mv_georefine_tcvq256_f32<6, GEOREFINE_TCVQ256_LUT_CB_K6_OFF, block_georefine_tcvq256_k6>;
+template [[host_name("kernel_mul_mv_georefine_tcvq256_k7_f32")]] kernel mul_mv_tcvq256_t kernel_mul_mv_georefine_tcvq256_f32<7, GEOREFINE_TCVQ256_LUT_CB_K7_OFF, block_georefine_tcvq256_k7>;
+
+template<int k_in, int cb_off, typename block_q>
+kernel void kernel_mul_mv_id_georefine_tcvq256_f32(
+        constant ggml_metal_kargs_mul_mv_id & args [[buffer(0)]],
+        device const char  * src0s    [[buffer(1)]],
+        device const char  * src1     [[buffer(2)]],
+        device       char  * dst      [[buffer(3)]],
+        device const char  * ids      [[buffer(4)]],
+        device const float * tcvq_lut [[buffer(5)]],
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    const int iid1 = tgpig.z / args.nei0;
+    const int idx  = tgpig.z % args.nei0;
+    tgpig.z = 0;
+
+    const int32_t i02 = ((device const int32_t *) (ids + (uint64_t) iid1 * args.nbi1))[idx];
+    const int64_t i11 = idx % args.ne11;
+    const int64_t i12 = iid1;
+    device char * dst_cur = dst + ((int64_t) idx * args.ne0 + i12 * args.ne1 * args.ne0) * sizeof(float);
+
+    if (i02 < 0) {
+        const int first_row = (tgpig.x * FC_mul_mv_nsg + sgitg) * N_R0_GEOREFINE_TCVQ256;
+        if (tiisg == 0) {
+            device float * dst_f32 = (device float *) dst_cur;
+            for (short row = 0; row < N_R0_GEOREFINE_TCVQ256; ++row) {
+                if (first_row + row < args.ne01) {
+                    dst_f32[first_row + row] = 0.0f;
+                }
+            }
+        }
+        return;
+    }
+
+    device const char * src0_cur = src0s + (uint64_t) i02 * args.nb02;
+    device const char * src1_cur = src1  + (uint64_t) i11 * args.nb11 + (uint64_t) i12 * args.nb12;
+
+    ggml_metal_kargs_mul_mv args0 = {
+        /*.ne00 =*/ args.ne00,
+        /*.ne01 =*/ args.ne01,
+        /*.ne02 =*/ 1,
+        /*.nb00 =*/ args.nb00,
+        /*.nb01 =*/ args.nb01,
+        /*.nb02 =*/ args.nb02,
+        /*.nb03 =*/ args.nb02,
+        /*.ne10 =*/ args.ne10,
+        /*.ne11 =*/ 1,
+        /*.ne12 =*/ 1,
+        /*.nb10 =*/ args.nb10,
+        /*.nb11 =*/ args.nb11,
+        /*.nb12 =*/ args.nb12,
+        /*.nb13 =*/ args.nb12,
+        /*.ne0  =*/ args.ne0,
+        /*.ne1  =*/ 1,
+        /*.nr0  =*/ args.nr0,
+        /*.r2   =*/ 1,
+        /*.r3   =*/ 1,
+    };
+
+    kernel_mul_mv_georefine_tcvq256_f32_impl<N_R0_GEOREFINE_TCVQ256, k_in, cb_off, block_q, ggml_metal_kargs_mul_mv>(
+        args0, src0_cur, src1_cur, dst_cur, tcvq_lut, tgpig, tiisg, sgitg);
+}
+
+typedef decltype(kernel_mul_mv_id_georefine_tcvq256_f32<3, GEOREFINE_TCVQ256_LUT_CB_K3_OFF, block_georefine_tcvq256_k3>) mul_mv_id_tcvq256_t;
+
+template [[host_name("kernel_mul_mv_id_georefine_tcvq256_k3_f32")]] kernel mul_mv_id_tcvq256_t kernel_mul_mv_id_georefine_tcvq256_f32<3, GEOREFINE_TCVQ256_LUT_CB_K3_OFF, block_georefine_tcvq256_k3>;
+template [[host_name("kernel_mul_mv_id_georefine_tcvq256_k4_f32")]] kernel mul_mv_id_tcvq256_t kernel_mul_mv_id_georefine_tcvq256_f32<4, GEOREFINE_TCVQ256_LUT_CB_K4_OFF, block_georefine_tcvq256_k4>;
+template [[host_name("kernel_mul_mv_id_georefine_tcvq256_k5_f32")]] kernel mul_mv_id_tcvq256_t kernel_mul_mv_id_georefine_tcvq256_f32<5, GEOREFINE_TCVQ256_LUT_CB_K5_OFF, block_georefine_tcvq256_k5>;
+template [[host_name("kernel_mul_mv_id_georefine_tcvq256_k6_f32")]] kernel mul_mv_id_tcvq256_t kernel_mul_mv_id_georefine_tcvq256_f32<6, GEOREFINE_TCVQ256_LUT_CB_K6_OFF, block_georefine_tcvq256_k6>;
+template [[host_name("kernel_mul_mv_id_georefine_tcvq256_k7_f32")]] kernel mul_mv_id_tcvq256_t kernel_mul_mv_id_georefine_tcvq256_f32<7, GEOREFINE_TCVQ256_LUT_CB_K7_OFF, block_georefine_tcvq256_k7>;
+
 //
 // matrix-vector multiplication
 //

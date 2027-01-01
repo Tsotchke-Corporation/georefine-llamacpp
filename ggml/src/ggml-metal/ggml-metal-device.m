@@ -5,6 +5,8 @@
 #import "ggml-backend-impl.h"
 #import "ggml-metal-impl.h"
 #import "ggml-metal-common.h"
+#define GGML_COMMON_DECL_C
+#import "ggml-common.h"
 
 #include <Foundation/Foundation.h>
 
@@ -924,6 +926,11 @@ struct ggml_metal_device {
 
     // virtual address for GPU memory allocations
     atomic_uintptr_t addr_virt;
+
+    // lazily-synced 497 KB shared Metal buffer for GeoRefine Selenite TCVQ256 codebooks & REL_U8_LUT
+    id<MTLBuffer> tcvq256_lut_buf;
+    uint64_t      tcvq256_lut_version;
+    NSLock      * tcvq256_lut_lock;
 };
 
 //
@@ -1398,6 +1405,15 @@ void ggml_metal_device_free(ggml_metal_device_t dev) {
         ggml_metal_library_free(dev->library);
         dev->library = NULL;
 
+        if (dev->tcvq256_lut_buf) {
+            [dev->tcvq256_lut_buf release];
+            dev->tcvq256_lut_buf = nil;
+        }
+        if (dev->tcvq256_lut_lock) {
+            [dev->tcvq256_lut_lock release];
+            dev->tcvq256_lut_lock = nil;
+        }
+
         if (dev->mtl_queue) {
             [dev->mtl_queue release];
             dev->mtl_queue = nil;
@@ -1422,6 +1438,32 @@ void * ggml_metal_device_get_queue(ggml_metal_device_t dev) {
 
 ggml_metal_library_t ggml_metal_device_get_library(ggml_metal_device_t dev) {
     return dev->library;
+}
+
+struct ggml_metal_buffer_id ggml_metal_device_get_tcvq256_lut_buffer(ggml_metal_device_t dev) {
+    struct ggml_metal_buffer_id res = { NULL, 0 };
+    if (!dev || !dev->mtl_device) {
+        return res;
+    }
+    if (!dev->tcvq256_lut_lock) {
+        dev->tcvq256_lut_lock = [[NSLock alloc] init];
+    }
+    [dev->tcvq256_lut_lock lock];
+    const uint64_t ver = ggml_georefine_tcvq256_get_lut_version();
+    const size_t nbytes = (size_t) GEOREFINE_TCVQ256_LUT_TOTAL_FLOATS * sizeof(float);
+    if (dev->tcvq256_lut_buf == nil) {
+        dev->tcvq256_lut_buf = [dev->mtl_device newBufferWithLength:nbytes options:MTLResourceStorageModeShared];
+        dev->tcvq256_lut_version = 0;
+    }
+    if (dev->tcvq256_lut_buf != nil && dev->tcvq256_lut_version != ver) {
+        const float * lut = ggml_georefine_tcvq256_get_lut_table();
+        memcpy([dev->tcvq256_lut_buf contents], lut, nbytes);
+        dev->tcvq256_lut_version = ver;
+    }
+    res.metal = (void *) dev->tcvq256_lut_buf;
+    res.offs  = 0;
+    [dev->tcvq256_lut_lock unlock];
+    return res;
 }
 
 void ggml_metal_device_rsets_add(ggml_metal_device_t dev, ggml_metal_rset_t rset) {
@@ -1635,6 +1677,11 @@ static bool ggml_metal_supports_cpy_type(enum ggml_type tsrc, enum ggml_type tds
         case GGML_TYPE_GEOREFINE_E8_14B:
         case GGML_TYPE_GEOREFINE_E8_12B_2S:
         case GGML_TYPE_GEOREFINE_BW16:
+        case GGML_TYPE_GEOREFINE_TCVQ256_K3:
+        case GGML_TYPE_GEOREFINE_TCVQ256_K4:
+        case GGML_TYPE_GEOREFINE_TCVQ256_K5:
+        case GGML_TYPE_GEOREFINE_TCVQ256_K6:
+        case GGML_TYPE_GEOREFINE_TCVQ256_K7:
         case GGML_TYPE_NVFP4:
             switch (tdst) {
                 case GGML_TYPE_F32:

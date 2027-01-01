@@ -83,6 +83,11 @@ GGML_API void dequantize_row_georefine_e8_13b   (const block_georefine_e8_13b   
 GGML_API void dequantize_row_georefine_e8_14b   (const block_georefine_e8_14b    * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 GGML_API void dequantize_row_georefine_e8_12b_2s(const block_georefine_e8_12b_2s * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 GGML_API void dequantize_row_georefine_bw16     (const block_georefine_bw16      * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+GGML_API void dequantize_row_georefine_tcvq256_k3(const block_georefine_tcvq256_k3 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+GGML_API void dequantize_row_georefine_tcvq256_k4(const block_georefine_tcvq256_k4 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+GGML_API void dequantize_row_georefine_tcvq256_k5(const block_georefine_tcvq256_k5 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+GGML_API void dequantize_row_georefine_tcvq256_k6(const block_georefine_tcvq256_k6 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+GGML_API void dequantize_row_georefine_tcvq256_k7(const block_georefine_tcvq256_k7 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 
 // Quantization utilizing an importance matrix (a.k.a. "Activation aWare Quantization")
 GGML_API size_t quantize_iq2_xxs(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix);

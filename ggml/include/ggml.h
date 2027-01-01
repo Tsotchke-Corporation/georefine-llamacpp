@@ -265,7 +265,12 @@ extern "C" {
         GGML_TYPE_GEOREFINE_E8_14B    = 145, // GeoRefine Focal-E8 14-bit, group 256 (58 B)
         GGML_TYPE_GEOREFINE_E8_12B_2S = 146, // GeoRefine Focal-E8 2-stage 12-bit iso, group 256 (100 B)
         GGML_TYPE_GEOREFINE_BW16      = 147, // GeoRefine Facet Barnes-Wall Lambda_16, group 64 (54 B)
-        GGML_TYPE_COUNT   = 148,
+        GGML_TYPE_GEOREFINE_TCVQ256_K3 = 148, // GeoRefine Selenite TCVQ256 k_in=3 (1.625 bpw, group 128, 26 B)
+        GGML_TYPE_GEOREFINE_TCVQ256_K4 = 149, // GeoRefine Selenite TCVQ256 k_in=4 (2.125 bpw, group 128, 34 B)
+        GGML_TYPE_GEOREFINE_TCVQ256_K5 = 150, // GeoRefine Selenite TCVQ256 k_in=5 (2.625 bpw, group 128, 42 B)
+        GGML_TYPE_GEOREFINE_TCVQ256_K6 = 151, // GeoRefine Selenite TCVQ256 k_in=6 (3.125 bpw, group 128, 50 B)
+        GGML_TYPE_GEOREFINE_TCVQ256_K7 = 152, // GeoRefine Selenite TCVQ256 k_in=7 (3.625 bpw, group 128, 58 B)
+        GGML_TYPE_COUNT   = 153,
     };
 
     // [TAG_GGML_PREC]
@@ -2900,6 +2905,20 @@ extern "C" {
     };
 
     GGML_API const struct ggml_type_traits * ggml_get_type_traits(enum ggml_type type);
+
+    // GeoRefine Selenite TCVQ256 runtime codebook & REL_U8_LUT registration API
+    // Flat LUT layout (127,232 floats = 508,928 B):
+    //   [0..255]:       rel_u8_lut[256]
+    //   [256..4351]:    cb_k3[256 * 8 * 2]
+    //   [4352..12543]:  cb_k4[256 * 16 * 2]
+    //   [12544..28927]: cb_k5[256 * 32 * 2]
+    //   [28928..61695]: cb_k6[256 * 64 * 2]
+    //   [61696..127231]:cb_k7[256 * 128 * 2]
+    GGML_API void          ggml_georefine_tcvq256_set_codebook(int k_in, const float * cb_flat, size_t n_floats);
+    GGML_API void          ggml_georefine_tcvq256_set_rel_u8_lut(const float * rel_lut, size_t n_floats);
+    GGML_API const float * ggml_georefine_tcvq256_get_lut_table(void);
+    GGML_API uint64_t      ggml_georefine_tcvq256_get_lut_version(void);
+    GGML_API void          ggml_georefine_tcvq256_reset_default_luts(void);
 
     // ggml threadpool
     // TODO: currently, only a few functions are in the base ggml API, while the rest are in the CPU backend

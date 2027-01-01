@@ -665,6 +665,36 @@ void ggml_vec_dot_georefine_bw16_f32(int n, float * GGML_RESTRICT s, size_t bs, 
     *s = sumf;
 }
 
+#define DEFINE_VEC_DOT_GEOREFINE_TCVQ256(KSYM, BLK_T, DEQUANT_FN)                                                  \
+void ggml_vec_dot_georefine_tcvq256_##KSYM##_f32(int n, float * GGML_RESTRICT s, size_t bs,                        \
+        const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {             \
+    assert(n % QK_GEOREFINE_TCVQ256 == 0);                                                                         \
+    assert(nrc == 1);                                                                                              \
+    UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);                                                               \
+    const BLK_T * GGML_RESTRICT x = vx;                                                                            \
+    const float * GGML_RESTRICT y = vy;                                                                            \
+    const int nb = n / QK_GEOREFINE_TCVQ256;                                                                       \
+    float tmp[QK_GEOREFINE_TCVQ256];                                                                               \
+    double sumf = 0.0;                                                                                             \
+    for (int i = 0; i < nb; ++i) {                                                                                 \
+        DEQUANT_FN(&x[i], tmp, QK_GEOREFINE_TCVQ256);                                                              \
+        const float * yp = y + i * QK_GEOREFINE_TCVQ256;                                                           \
+        double bsum = 0.0;                                                                                         \
+        for (int j = 0; j < QK_GEOREFINE_TCVQ256; ++j) {                                                           \
+            bsum += (double) tmp[j] * (double) yp[j];                                                              \
+        }                                                                                                          \
+        sumf += bsum;                                                                                              \
+    }                                                                                                              \
+    *s = (float) sumf;                                                                                             \
+}
+
+DEFINE_VEC_DOT_GEOREFINE_TCVQ256(k3, block_georefine_tcvq256_k3, dequantize_row_georefine_tcvq256_k3)
+DEFINE_VEC_DOT_GEOREFINE_TCVQ256(k4, block_georefine_tcvq256_k4, dequantize_row_georefine_tcvq256_k4)
+DEFINE_VEC_DOT_GEOREFINE_TCVQ256(k5, block_georefine_tcvq256_k5, dequantize_row_georefine_tcvq256_k5)
+DEFINE_VEC_DOT_GEOREFINE_TCVQ256(k6, block_georefine_tcvq256_k6, dequantize_row_georefine_tcvq256_k6)
+DEFINE_VEC_DOT_GEOREFINE_TCVQ256(k7, block_georefine_tcvq256_k7, dequantize_row_georefine_tcvq256_k7)
+#undef DEFINE_VEC_DOT_GEOREFINE_TCVQ256
+
 void ggml_vec_dot_tq1_0_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(nrc == 1);
     UNUSED(nrc);

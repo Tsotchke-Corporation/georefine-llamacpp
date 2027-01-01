@@ -298,6 +298,8 @@ enum ggml_metal_device_id {
 
 const char * ggml_metal_device_id_token(enum ggml_metal_device_id id);
 
+struct ggml_metal_buffer_id ggml_metal_device_get_tcvq256_lut_buffer(ggml_metal_device_t dev);
+
 struct ggml_metal_device_props {
     int device;
     int device_phys;

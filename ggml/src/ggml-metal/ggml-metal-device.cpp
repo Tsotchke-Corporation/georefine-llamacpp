@@ -1294,6 +1294,15 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
                 nsg = N_SG_GEOREFINE_BW16;
                 nr0 = N_R0_GEOREFINE_BW16;
             } break;
+        case GGML_TYPE_GEOREFINE_TCVQ256_K3:
+        case GGML_TYPE_GEOREFINE_TCVQ256_K4:
+        case GGML_TYPE_GEOREFINE_TCVQ256_K5:
+        case GGML_TYPE_GEOREFINE_TCVQ256_K6:
+        case GGML_TYPE_GEOREFINE_TCVQ256_K7:
+            {
+                nsg = N_SG_GEOREFINE_TCVQ256;
+                nr0 = N_R0_GEOREFINE_TCVQ256;
+            } break;
         default:
             {
                 GGML_LOG_ERROR("Asserting on type %d\n", (int) tsrc0);
@@ -1623,6 +1632,15 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             {
                 nsg = N_SG_GEOREFINE_BW16;
                 nr0 = N_R0_GEOREFINE_BW16;
+            } break;
+        case GGML_TYPE_GEOREFINE_TCVQ256_K3:
+        case GGML_TYPE_GEOREFINE_TCVQ256_K4:
+        case GGML_TYPE_GEOREFINE_TCVQ256_K5:
+        case GGML_TYPE_GEOREFINE_TCVQ256_K6:
+        case GGML_TYPE_GEOREFINE_TCVQ256_K7:
+            {
+                nsg = N_SG_GEOREFINE_TCVQ256;
+                nr0 = N_R0_GEOREFINE_TCVQ256;
             } break;
         default:
             {

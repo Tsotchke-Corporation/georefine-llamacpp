@@ -2681,10 +2681,38 @@ struct llama_model_inkling2 : public llama_model_base {
     llama_model_inkling2(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
-    uint32_t graph_nodes_per_tensor() const override { return 32; }
+    void post_load_data() override;
+    uint32_t graph_nodes_per_tensor() const override { return selenite_tcvq256 ? 64 : 32; }
 
     // the layers stored in the file
     virtual int n_layer_phys() const { return hparams.n_layer(); }
+
+    // Selenite v6 mixed-rate TCVQ256 + NVFP4 expert buckets (default-OFF unless selenite.tcvq256 = true)
+    static constexpr int SELENITE_MAX_BUCKETS = 7; // 0..4: TCVQ256 k3..k7, 5: NVFP4, 6: Q8_0/Q6_K (int5)
+
+    struct selenite_bucket {
+        ggml_tensor * weight  = nullptr; // [K, M, n_b]
+        ggml_tensor * id_map  = nullptr; // [1, n_expert] I32 -> local idx or -1
+        ggml_tensor * scale   = nullptr; // [n_b] F32 (optional, e.g. NVFP4 outer scale)
+        bool          is_tcvq = false;
+    };
+
+    struct selenite_layer {
+        std::vector<selenite_bucket> w13_buckets;
+        std::vector<selenite_bucket> w2_buckets;
+        ggml_tensor * w13_rms  = nullptr; // [2*n_ff_exp, n_expert] F16
+        ggml_tensor * w2_rms   = nullptr; // [n_embd,     n_expert] F16
+        ggml_tensor * w13_sr   = nullptr; // [n_embd]               F32
+        ggml_tensor * w2_sr    = nullptr; // [n_ff_exp,   n_expert] F32
+        ggml_tensor * fwht_128 = nullptr; // [128, 128]             F32 (runtime-created)
+        bool          has_tcvq_w13 = false;
+        bool          has_tcvq_w2  = false;
+    };
+
+    bool selenite_tcvq256 = false;
+    ggml_tensor * selenite_rel_lut = nullptr;
+    ggml_tensor * selenite_cb[5]   = {};
+    std::vector<selenite_layer> selenite_layers;
 
     // message controllers of the q, k, v and ffn inputs of a looped layer (inkling2_loop)
     enum { LOOP_CTRL_Q, LOOP_CTRL_K, LOOP_CTRL_V, LOOP_CTRL_FFN, LOOP_CTRL_COUNT };
@@ -2709,6 +2737,7 @@ struct llama_model_inkling2 : public llama_model_base {
                 llm_graph_input_rs * inp,
                 int64_t offset);
         ggml_tensor * control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl);
+        ggml_tensor * build_selenite_moe_ffn(ggml_tensor * cur, int il, int ip);
 
     protected:
         // the helpers alone, a derived graph builds its own body

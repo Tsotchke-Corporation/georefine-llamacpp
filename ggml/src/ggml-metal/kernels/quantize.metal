@@ -282,6 +282,53 @@ template [[host_name("kernel_cpy_georefine_e8_14b_f16")]]    kernel cpy_q_f_t ke
 template [[host_name("kernel_cpy_georefine_e8_12b_2s_f16")]] kernel cpy_q_f_t kernel_cpy_q_f32<half4x4, block_georefine_e8_12b_2s, QK_NL, dequantize_georefine_e8_12b_2s>;
 template [[host_name("kernel_cpy_georefine_bw16_f16")]]      kernel cpy_q_f_t kernel_cpy_q_f32<half4x4, block_georefine_bw16,      4,     dequantize_georefine_bw16>;
 
+template<typename T4x4, typename block_q, int k_in, int cb_off>
+kernel void kernel_cpy_georefine_tcvq256(
+        constant ggml_metal_kargs_cpy & args [[buffer(0)]],
+        device  const char  * src0     [[buffer(1)]],
+        device        char  * dst      [[buffer(2)]],
+        device  const float * tcvq_lut [[buffer(3)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int32_t i03 = tgpig[2];
+    const int32_t i02 = tgpig[1];
+    const int32_t i01 = ntg[1] == 1 ? tgpig[0]%args.ne01 : tgpig[0]*ntg[1] + tpitg.y;
+    const int32_t iw0 = ntg[1] == 1 ? tgpig[0]/args.ne01 : 0;
+    if (i01 >= args.ne01) {
+        return;
+    }
+    const int64_t n = i03*args.ne02*args.ne01*args.ne00 + i02*args.ne01*args.ne00 + i01*args.ne00;
+    const int32_t i3 = n/(args.ne2*args.ne1*args.ne0);
+    const int32_t i2 = (n - i3*args.ne2*args.ne1*args.ne0)/(args.ne1*args.ne0);
+    const int32_t i1 = (n - i3*args.ne2*args.ne1*args.ne0 - i2*args.ne1*args.ne0)/args.ne0;
+    const int32_t i0 = (n - i3*args.ne2*args.ne1*args.ne0 - i2*args.ne1*args.ne0 - i1*args.ne0);
+
+    device const block_q * src_data = (device const block_q *)(src0 + i03*args.nb03 + i02*args.nb02 + i01*args.nb01);
+    device       T4x4    * dst_data = (device       T4x4    *)(dst  +  i3*args.nb3  +  i2*args.nb2  +  i1*args.nb1 + i0*args.nb0);
+
+    for (int32_t i00 = iw0*ntg[0] + tpitg.x; i00 < args.nk0;) {
+        T4x4 temp;
+        dequantize_georefine_tcvq256_sub16<T4x4, block_q, k_in, cb_off>(src_data + i00/8, (short)(i00%8), tcvq_lut, temp);
+        dst_data[i00] = temp;
+        break;
+    }
+}
+
+typedef decltype(kernel_cpy_georefine_tcvq256<float4x4, block_georefine_tcvq256_k3, 3, GEOREFINE_TCVQ256_LUT_CB_K3_OFF>) cpy_tcvq256_t;
+
+template [[host_name("kernel_cpy_georefine_tcvq256_k3_f32")]] kernel cpy_tcvq256_t kernel_cpy_georefine_tcvq256<float4x4, block_georefine_tcvq256_k3, 3, GEOREFINE_TCVQ256_LUT_CB_K3_OFF>;
+template [[host_name("kernel_cpy_georefine_tcvq256_k4_f32")]] kernel cpy_tcvq256_t kernel_cpy_georefine_tcvq256<float4x4, block_georefine_tcvq256_k4, 4, GEOREFINE_TCVQ256_LUT_CB_K4_OFF>;
+template [[host_name("kernel_cpy_georefine_tcvq256_k5_f32")]] kernel cpy_tcvq256_t kernel_cpy_georefine_tcvq256<float4x4, block_georefine_tcvq256_k5, 5, GEOREFINE_TCVQ256_LUT_CB_K5_OFF>;
+template [[host_name("kernel_cpy_georefine_tcvq256_k6_f32")]] kernel cpy_tcvq256_t kernel_cpy_georefine_tcvq256<float4x4, block_georefine_tcvq256_k6, 6, GEOREFINE_TCVQ256_LUT_CB_K6_OFF>;
+template [[host_name("kernel_cpy_georefine_tcvq256_k7_f32")]] kernel cpy_tcvq256_t kernel_cpy_georefine_tcvq256<float4x4, block_georefine_tcvq256_k7, 7, GEOREFINE_TCVQ256_LUT_CB_K7_OFF>;
+
+template [[host_name("kernel_cpy_georefine_tcvq256_k3_f16")]] kernel cpy_tcvq256_t kernel_cpy_georefine_tcvq256<half4x4, block_georefine_tcvq256_k3, 3, GEOREFINE_TCVQ256_LUT_CB_K3_OFF>;
+template [[host_name("kernel_cpy_georefine_tcvq256_k4_f16")]] kernel cpy_tcvq256_t kernel_cpy_georefine_tcvq256<half4x4, block_georefine_tcvq256_k4, 4, GEOREFINE_TCVQ256_LUT_CB_K4_OFF>;
+template [[host_name("kernel_cpy_georefine_tcvq256_k5_f16")]] kernel cpy_tcvq256_t kernel_cpy_georefine_tcvq256<half4x4, block_georefine_tcvq256_k5, 5, GEOREFINE_TCVQ256_LUT_CB_K5_OFF>;
+template [[host_name("kernel_cpy_georefine_tcvq256_k6_f16")]] kernel cpy_tcvq256_t kernel_cpy_georefine_tcvq256<half4x4, block_georefine_tcvq256_k6, 6, GEOREFINE_TCVQ256_LUT_CB_K6_OFF>;
+template [[host_name("kernel_cpy_georefine_tcvq256_k7_f16")]] kernel cpy_tcvq256_t kernel_cpy_georefine_tcvq256<half4x4, block_georefine_tcvq256_k7, 7, GEOREFINE_TCVQ256_LUT_CB_K7_OFF>;
+
 template<typename T>
 static void concat_copy(device const char * src, device char * dst, const int n, const int tid, const int nth) {
     if (n <= 0) {
@@ -574,6 +621,44 @@ template [[host_name("kernel_get_rows_georefine_e8_13b")]]    kernel get_rows_q_
 template [[host_name("kernel_get_rows_georefine_e8_14b")]]    kernel get_rows_q_t kernel_get_rows_q<block_georefine_e8_14b,    QK_NL, dequantize_georefine_e8_14b>;
 template [[host_name("kernel_get_rows_georefine_e8_12b_2s")]] kernel get_rows_q_t kernel_get_rows_q<block_georefine_e8_12b_2s, QK_NL, dequantize_georefine_e8_12b_2s>;
 template [[host_name("kernel_get_rows_georefine_bw16")]]      kernel get_rows_q_t kernel_get_rows_q<block_georefine_bw16,      4,     dequantize_georefine_bw16>;
+
+template<typename block_q, int k_in, int cb_off>
+kernel void kernel_get_rows_georefine_tcvq256(
+        constant ggml_metal_kargs_get_rows & args [[buffer(0)]],
+        device const  void * src0     [[buffer(1)]],
+        device const  void * src1     [[buffer(2)]],
+        device        void * dst      [[buffer(3)]],
+        device const float * tcvq_lut [[buffer(4)]],
+        uint3               tgpig[[threadgroup_position_in_grid]],
+        ushort              tiitg[[thread_index_in_threadgroup]],
+        ushort3             ntg  [[threads_per_threadgroup]]) {
+    const int32_t iw0 = tgpig.x/args.ne10;
+    const int32_t i10 = tgpig.x%args.ne10;
+    const int32_t i11 = tgpig.y;
+    const int32_t i12 = tgpig.z;
+
+    const int32_t r = ((const device int32_t *) ((const device char *) src1 + i12*args.nb12 + i11*args.nb11 + i10*args.nb10))[0];
+    const int32_t i02 = i11;
+    const int32_t i03 = i12;
+
+    auto psrc = (device const block_q *) ((const device char *) src0 + i03*args.nb03 + i02*args.nb02 +   r*args.nb01);
+    auto pdst = (device      float4x4 *) ((      device char *) dst  + i12*args.nb3  + i11*args.nb2  + i10*args.nb1);
+
+    for (int ind = iw0*ntg.x + tiitg; ind < args.ne00t;) {
+        float4x4 temp;
+        dequantize_georefine_tcvq256_sub16<float4x4, block_q, k_in, cb_off>(psrc + ind/8, (short)(ind%8), tcvq_lut, temp);
+        pdst[ind] = temp;
+        break;
+    }
+}
+
+typedef decltype(kernel_get_rows_georefine_tcvq256<block_georefine_tcvq256_k3, 3, GEOREFINE_TCVQ256_LUT_CB_K3_OFF>) get_rows_tcvq256_t;
+
+template [[host_name("kernel_get_rows_georefine_tcvq256_k3")]] kernel get_rows_tcvq256_t kernel_get_rows_georefine_tcvq256<block_georefine_tcvq256_k3, 3, GEOREFINE_TCVQ256_LUT_CB_K3_OFF>;
+template [[host_name("kernel_get_rows_georefine_tcvq256_k4")]] kernel get_rows_tcvq256_t kernel_get_rows_georefine_tcvq256<block_georefine_tcvq256_k4, 4, GEOREFINE_TCVQ256_LUT_CB_K4_OFF>;
+template [[host_name("kernel_get_rows_georefine_tcvq256_k5")]] kernel get_rows_tcvq256_t kernel_get_rows_georefine_tcvq256<block_georefine_tcvq256_k5, 5, GEOREFINE_TCVQ256_LUT_CB_K5_OFF>;
+template [[host_name("kernel_get_rows_georefine_tcvq256_k6")]] kernel get_rows_tcvq256_t kernel_get_rows_georefine_tcvq256<block_georefine_tcvq256_k6, 6, GEOREFINE_TCVQ256_LUT_CB_K6_OFF>;
+template [[host_name("kernel_get_rows_georefine_tcvq256_k7")]] kernel get_rows_tcvq256_t kernel_get_rows_georefine_tcvq256<block_georefine_tcvq256_k7, 7, GEOREFINE_TCVQ256_LUT_CB_K7_OFF>;
 
 template<typename TS, typename TI, short QK, typename block_q, void (*quantize_func)(device const float *, device block_q &)>
 kernel void kernel_set_rows_q(

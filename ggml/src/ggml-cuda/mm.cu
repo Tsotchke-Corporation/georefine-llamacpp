@@ -9,6 +9,7 @@
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
+#include "georefine-tcvq256.cuh"
 
 #include <cctype>
 #include <cstring>
@@ -460,6 +461,14 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
     }
 
+    if (ggml_type_is_georefine_tcvq256(src0->type)) {
+        if (ne11 <= MMVQ_MAX_BATCH_SIZE) {
+            ggml_cuda_mul_mat_vec_georefine_tcvq256(ctx, src0, src1, nullptr, dst);
+            return false;
+        }
+        return ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
+    }
+
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
 
@@ -532,6 +541,9 @@ bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
     }
 
     if (dst->ne[2] <= MMVQ_MAX_BATCH_SIZE) {
+        if (ggml_type_is_georefine_tcvq256(src0->type)) {
+            return false;
+        }
         if (ggml_is_quantized(src0->type)) {
             if (dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc)) {
                 return false;
@@ -586,7 +598,12 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, ids, dst, cc);
 
         static_assert(MMVQ_MAX_BATCH_SIZE == MMVF_MAX_BATCH_SIZE);
-        if (!use_mmq_few && ne2 <= MMVQ_MAX_BATCH_SIZE) {
+        if (ggml_type_is_georefine_tcvq256(src0->type)) {
+            if (ne2 <= MMVQ_MAX_BATCH_SIZE) {
+                ggml_cuda_mul_mat_vec_georefine_tcvq256(ctx, src0, src1, ids, dst);
+                return false;
+            }
+        } else if (!use_mmq_few && ne2 <= MMVQ_MAX_BATCH_SIZE) {
             if (ggml_is_quantized(src0->type)) {
                 const int mmvq_mmid_max = get_mmvq_mmid_max_batch(src0->type, cc);
                 if (ne2 <= mmvq_mmid_max) {
@@ -600,17 +617,17 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             }
         }
 
-        if (use_mmq_few) {
+        if (!ggml_type_is_georefine_tcvq256(src0->type) && use_mmq_few) {
             ggml_cuda_mul_mat_q_few(ctx, src0, src1, ids, dst);
             return false;
         }
 
-        if (ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02)) {
+        if (!ggml_type_is_georefine_tcvq256(src0->type) && ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02)) {
             ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst, scale_fold ? &fusion : nullptr);
             return scale_fold;
         }
 
-        if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
+        if (!ggml_type_is_georefine_tcvq256(src0->type) && src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
             if (dst->type != GGML_TYPE_F32) {
                 // MMF writes only F32
                 ggml_cuda_mul_mat_via_type(ctx, dst, GGML_TYPE_F32, [&](ggml_tensor * dst_f32) {
