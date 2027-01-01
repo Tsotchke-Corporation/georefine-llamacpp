@@ -291,6 +291,10 @@ def pack_e8_blocks(
     row_perm: np.ndarray | None = None,
 ) -> tuple[np.ndarray, GGMLQuantizationType, tuple[int, int]]:
     """Pack Focal-E8 `packed_tiles` + `scales_fp16` directly into GGML block bytes (zero requantization)."""
+    if entry.get("sparse128_packed_u8") is not None or entry.get("sparse128_scales_fp16") is not None:
+        raise ValueError(
+            "FAIL-CLOSED: GGML GEOREFINE_E8 blocks do not carry sparse128 residuals; refusing silent drop"
+        )
     M, N = int(entry["shape"][0]), int(entry["shape"][1])
     bits = int(entry["bits"])
     gs = int(entry.get("group_size", 256))
@@ -720,7 +724,7 @@ def export_lora_gguf(
     planned: list[tuple[str, str, str, list[int], list[int], float]] = []
     est_bytes = 0
     for name, ad in sorted(lowrank_adapters.items()):
-        gguf_base, kind, _ = map_e8_name_to_gguf(name, n_layer)
+        gguf_base, _, kind = map_e8_name_to_gguf(name, n_layer)
         a_shape = [int(d) for d in ad["lora_A"]["shape"]]
         b_shape = [int(d) for d in ad["lora_B"]["shape"]]
         scale = float(ad.get("scale", 1.0))
