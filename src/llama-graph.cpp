@@ -1933,6 +1933,48 @@ ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
     return s;
 }
 
+bool llm_graph_context::has_lora_weight(ggml_tensor * w) const {
+    for (const auto & lora : *loras) {
+        if (lora.first->get_weight(w) != nullptr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+ggml_tensor * llm_graph_context::build_lora_delta(
+          ggml_tensor * w,
+          ggml_tensor * cur) const {
+    ggml_tensor * delta = nullptr;
+
+    for (const auto & lora : *loras) {
+        llama_adapter_lora_weight * lw = lora.first->get_weight(w);
+        if (lw == nullptr) {
+            continue;
+        }
+
+        const float adapter_scale = lora.second;
+        const float scale = lw->get_scale(lora.first->alpha, adapter_scale);
+
+        ggml_tensor * a_cur = ggml_mul_mat(ctx0, lw->a, cur);
+        // Scale the rank-r intermediate rather than the full [M] output so MUL_MAT(B) + ADD stay adjacent for fusion;
+        // fall back to post-B scaling only for extreme scales outside safe F16 intermediate dynamic range.
+        const float abs_scale = fabsf(scale);
+        const bool  scale_pre = (scale == 1.0f) || (abs_scale >= 1e-3f && abs_scale <= 1e3f);
+        if (scale_pre && scale != 1.0f) {
+            a_cur = ggml_scale(ctx0, a_cur, scale);
+        }
+
+        ggml_tensor * ab_cur = ggml_mul_mat(ctx0, lw->b, a_cur);
+        if (!scale_pre) {
+            ab_cur = ggml_scale(ctx0, ab_cur, scale);
+        }
+        delta = delta ? ggml_add(ctx0, delta, ab_cur) : ab_cur;
+    }
+
+    return delta;
+}
+
 ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
           ggml_tensor * cur) const {
@@ -1955,12 +1997,17 @@ ggml_tensor * llm_graph_context::build_lora_mm(
         const float adapter_scale = lora.second;
         const float scale = lw->get_scale(lora.first->alpha, adapter_scale);
 
-        ggml_tensor * ab_cur = ggml_mul_mat(
-                ctx0, lw->b,
-                ggml_mul_mat(ctx0, lw->a, cur)
-                );
+        ggml_tensor * a_cur = ggml_mul_mat(ctx0, lw->a, cur);
+        const float abs_scale = fabsf(scale);
+        const bool  scale_pre = (scale == 1.0f) || (abs_scale >= 1e-3f && abs_scale <= 1e3f);
+        if (scale_pre && scale != 1.0f) {
+            a_cur = ggml_scale(ctx0, a_cur, scale);
+        }
 
-        ab_cur = ggml_scale(ctx0, ab_cur, scale);
+        ggml_tensor * ab_cur = ggml_mul_mat(ctx0, lw->b, a_cur);
+        if (!scale_pre) {
+            ab_cur = ggml_scale(ctx0, ab_cur, scale);
+        }
         res = ggml_add(ctx0, res, ab_cur);
     }
 
@@ -2046,13 +2093,17 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
         const float rank  = (float) lw->b->ne[0];
         const float scale = alpha ? lora.second * alpha / rank : lora.second;
 
-        ggml_tensor * ab_cur = ggml_mul_mat_id(
-                ctx0, lw->b,
-                ggml_mul_mat_id(ctx0, lw->a, cur, ids),
-                ids
-                );
+        ggml_tensor * a_cur = ggml_mul_mat_id(ctx0, lw->a, cur, ids);
+        const float abs_scale = fabsf(scale);
+        const bool  scale_pre = (scale == 1.0f) || (abs_scale >= 1e-3f && abs_scale <= 1e3f);
+        if (scale_pre && scale != 1.0f) {
+            a_cur = ggml_scale(ctx0, a_cur, scale);
+        }
 
-        ab_cur = ggml_scale(ctx0, ab_cur, scale);
+        ggml_tensor * ab_cur = ggml_mul_mat_id(ctx0, lw->b, a_cur, ids);
+        if (!scale_pre) {
+            ab_cur = ggml_scale(ctx0, ab_cur, scale);
+        }
         res = ggml_add(ctx0, res, ab_cur);
     }
 
@@ -2238,35 +2289,67 @@ ggml_tensor * llm_graph_context::build_ffn(
                  int   il) const {
     const llm_arch arch = model.arch;
 
-    ggml_tensor * tmp = up ? build_lora_mm(up, cur) : cur;
-    cb(tmp, "ffn_up", il);
+    ggml_tensor * tmp = nullptr;
+    const bool pre_expand_ffn_lora = !loras->empty() && up && gate &&
+        type_gate == LLM_FFN_PAR && !up_b && !gate_b &&
+        up->type == gate->type && ggml_are_same_shape(up, gate) &&
+        has_lora_weight(up) && has_lora_weight(gate);
 
-    if (up_b) {
-        tmp = ggml_add(ctx0, tmp, up_b);
-        cb(tmp, "ffn_up_b", il);
-    }
+    if (pre_expand_ffn_lora) {
+        // Pre-expand both LoRA deltas before the base projections so that
+        // ggml_build_forward_expand(gf, glu) emits [gate_mm, gate_add, up_mm, up_add, glu]
+        // consecutively, preserving the 5-node fused gate+bias/up+bias/GLU kernel.
+        ggml_tensor * up_delta   = build_lora_delta(up,   cur);
+        ggml_tensor * gate_delta = build_lora_delta(gate, cur);
+        ggml_build_forward_expand(gf, up_delta);
+        ggml_build_forward_expand(gf, gate_delta);
 
-    if (gate) {
-        switch (type_gate) {
-            case LLM_FFN_SEQ:
-                {
-                    cur = build_lora_mm(gate, tmp);
-                    cb(cur, "ffn_gate", il);
-                } break;
-            case LLM_FFN_PAR:
-                {
-                    cur = build_lora_mm(gate, cur);
-                    cb(cur, "ffn_gate", il);
-                } break;
+        ggml_tensor * up_mm = ggml_mul_mat_ext(ctx0, up, build_hadamard_input(up, cur), get_weight_scale(up), get_input_scale(up));
+        if (up->type == GGML_TYPE_NVFP4) {
+            ggml_prec_set_acc(up_mm, GGML_PREC_BF16);
         }
+        prec_policy.apply(up_mm, up);
+        tmp = ggml_add(ctx0, up_mm, up_delta);
+        cb(tmp, "ffn_up", il);
 
-        if (gate_b) {
-            cur = ggml_add(ctx0, cur, gate_b);
-            cb(cur, "ffn_gate_b", il);
+        ggml_tensor * gate_mm = ggml_mul_mat_ext(ctx0, gate, build_hadamard_input(gate, cur), get_weight_scale(gate), get_input_scale(gate));
+        if (gate->type == GGML_TYPE_NVFP4) {
+            ggml_prec_set_acc(gate_mm, GGML_PREC_BF16);
         }
-
+        prec_policy.apply(gate_mm, gate);
+        cur = ggml_add(ctx0, gate_mm, gate_delta);
+        cb(cur, "ffn_gate", il);
     } else {
-        cur = tmp;
+        tmp = up ? build_lora_mm(up, cur) : cur;
+        cb(tmp, "ffn_up", il);
+
+        if (up_b) {
+            tmp = ggml_add(ctx0, tmp, up_b);
+            cb(tmp, "ffn_up_b", il);
+        }
+
+        if (gate) {
+            switch (type_gate) {
+                case LLM_FFN_SEQ:
+                    {
+                        cur = build_lora_mm(gate, tmp);
+                        cb(cur, "ffn_gate", il);
+                    } break;
+                case LLM_FFN_PAR:
+                    {
+                        cur = build_lora_mm(gate, cur);
+                        cb(cur, "ffn_gate", il);
+                    } break;
+            }
+
+            if (gate_b) {
+                cur = ggml_add(ctx0, cur, gate_b);
+                cb(cur, "ffn_gate_b", il);
+            }
+
+        } else {
+            cur = tmp;
+        }
     }
 
     switch (type_op) {

@@ -2306,6 +2306,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
                 "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp",
                 "ssm_out",
                 "shortconv.in_proj", "shortconv.out_proj",
+                "nextn.eh_proj", "nextn.shared_head_head",
             };
             if (name == "output.weight") {
                 return true; // the output head is built through build_lora_mm in every arch
@@ -2394,6 +2395,23 @@ void llama_model_base::load_tensors_hadamard() {
     // inverse transforms use the buffer type of the forward rotations, not the host type of a CPU-mapped table (no PCIe round trip per token)
     ggml_backend_buffer_type_t preferred_buft = nullptr;
 
+    // NextN/MTP blocks are intentionally skipped when load_mtp == false; do not fail Hadamard lookup on skipped blocks.
+    const auto is_skipped_nextn_weight = [&](const std::string & weight_name) -> bool {
+        if (hparams.n_layer_nextn == 0 || weight_name.compare(0, 4, "blk.") != 0) {
+            return false;
+        }
+        size_t pos = 4;
+        uint32_t bid = 0;
+        while (pos < weight_name.size() && isdigit((unsigned char) weight_name[pos])) {
+            bid = bid * 10 + (uint32_t) (weight_name[pos] - '0');
+            pos++;
+        }
+        if (pos == 4 || pos >= weight_name.size() || weight_name[pos] != '.') {
+            return false;
+        }
+        return bid >= hparams.n_layer() && bid < hparams.n_layer_all && layers[bid].attn_norm == nullptr;
+    };
+
     for (const auto & [blocks, target] : groups) {
         for (const auto & entry : *blocks) {
             const std::string & weight_name = entry.first;
@@ -2406,6 +2424,9 @@ void llama_model_base::load_tensors_hadamard() {
                 }
             }
             if (weight == nullptr) {
+                if (is_skipped_nextn_weight(weight_name)) {
+                    continue;
+                }
                 throw std::runtime_error(format("prism.hadamard weight not found: %s", weight_name.c_str()));
             }
             if (weight->ne[0] % block_size != 0) {
@@ -2619,6 +2640,9 @@ void llama_model_base::load_tensors_hadamard() {
 
         for (const auto & weight_name : hdmd.kronecker_weights) {
             const ggml_tensor * weight = get_tensor(weight_name.c_str());
+            if (weight == nullptr && is_skipped_nextn_weight(weight_name)) {
+                continue;
+            }
             if (!weight || !weight->buffer) {
                 throw std::runtime_error(format("georefine.focal.kronecker weight not found: %s", weight_name.c_str()));
             }

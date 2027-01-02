@@ -3639,6 +3639,10 @@ private:
             // TODO @ngxson : alora handling is too messy, need to refactor it to be more clear and maintainable
             // apply lora, only need to do it once per batch
             common_set_adapter_lora(ctx_tgt, slot_batched->lora);
+            if (ctx_dft != nullptr && model_dft == nullptr) {
+                // MTP draft context shares model_tgt; mirror target LoRAs so any MTP/LM-head adapters stay aligned
+                common_set_adapter_lora(ctx_dft, slot_batched->lora);
+            }
 
             // if the lora is temporarily disabled for an alora, re-enable it
             // for next time

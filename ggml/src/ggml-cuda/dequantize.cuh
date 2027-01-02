@@ -6,6 +6,10 @@
 #include "georefine-e8.cuh"
 #include "georefine-bw16.cuh"
 
+#include <cstdint>
+#include <cstring>
+#include <type_traits>
+
 typedef void (*dequantize_kernel_t)(const void * vx, const int64_t ib, const int iqs, float2 & v);
 
 template<typename dst_t>
@@ -462,48 +466,91 @@ static __device__ __forceinline__ void dequantize_mxfp4(const void * vx, const i
 }
 
 template<typename dst_t>
+static __device__ __forceinline__ void georefine_store_vec8(dst_t * __restrict__ y, const float v[8]) {
+    if constexpr (std::is_same_v<dst_t, half>) {
+        if ((((uintptr_t) y) & 15u) == 0u) {
+            half2 h[4];
+            h[0] = ggml_cuda_cast<half2>(make_float2(v[0], v[1]));
+            h[1] = ggml_cuda_cast<half2>(make_float2(v[2], v[3]));
+            h[2] = ggml_cuda_cast<half2>(make_float2(v[4], v[5]));
+            h[3] = ggml_cuda_cast<half2>(make_float2(v[6], v[7]));
+            uint4 packed;
+            memcpy(&packed, h, sizeof(uint4));
+            *(uint4 *) y = packed;
+            return;
+        }
+    } else if constexpr (std::is_same_v<dst_t, nv_bfloat16>) {
+        if ((((uintptr_t) y) & 15u) == 0u) {
+            nv_bfloat162 b[4];
+            b[0] = ggml_cuda_cast<nv_bfloat162>(make_float2(v[0], v[1]));
+            b[1] = ggml_cuda_cast<nv_bfloat162>(make_float2(v[2], v[3]));
+            b[2] = ggml_cuda_cast<nv_bfloat162>(make_float2(v[4], v[5]));
+            b[3] = ggml_cuda_cast<nv_bfloat162>(make_float2(v[6], v[7]));
+            uint4 packed;
+            memcpy(&packed, b, sizeof(uint4));
+            *(uint4 *) y = packed;
+            return;
+        }
+    } else if constexpr (std::is_same_v<dst_t, float>) {
+        if ((((uintptr_t) y) & 15u) == 0u) {
+            *(float4 *) (y + 0) = make_float4(v[0], v[1], v[2], v[3]);
+            *(float4 *) (y + 4) = make_float4(v[4], v[5], v[6], v[7]);
+            return;
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        y[j] = ggml_cuda_cast<dst_t>(v[j]);
+    }
+}
+
+template<typename dst_t>
 static __device__ __forceinline__ void dequantize_georefine_e8_13b(const void * vx, const int64_t ib, dst_t * yy, const int tid) {
-    const block_georefine_e8_13b * x = (const block_georefine_e8_13b *) vx;
-    const float d = 0.25f * __half2float(x[ib].d);
-    const uint32_t code = georefine_extract_code<13>(x[ib].qs, tid);
+    const block_georefine_e8_13b * x = (const block_georefine_e8_13b *) vx + ib;
+    uint32_t code;
+    float d;
+    georefine_load_code_1s_warp32<13, block_georefine_e8_13b>(x, tid, code, d);
     const int2 q = georefine_decode_vec8_int8x4<13>(code);
-    dst_t * y = yy + 8 * tid;
+    float v[8];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        y[j + 0] = ggml_cuda_cast<dst_t>(d * (float)(int8_t)((q.x >> (8 * j)) & 0xFF));
-        y[j + 4] = ggml_cuda_cast<dst_t>(d * (float)(int8_t)((q.y >> (8 * j)) & 0xFF));
+        v[j + 0] = d * (float)(int8_t)((q.x >> (8 * j)) & 0xFF);
+        v[j + 4] = d * (float)(int8_t)((q.y >> (8 * j)) & 0xFF);
     }
+    georefine_store_vec8(yy + 8 * tid, v);
 }
 
 template<typename dst_t>
 static __device__ __forceinline__ void dequantize_georefine_e8_14b(const void * vx, const int64_t ib, dst_t * yy, const int tid) {
-    const block_georefine_e8_14b * x = (const block_georefine_e8_14b *) vx;
-    const float d = 0.25f * __half2float(x[ib].d);
-    const uint32_t code = georefine_extract_code<14>(x[ib].qs, tid);
+    const block_georefine_e8_14b * x = (const block_georefine_e8_14b *) vx + ib;
+    uint32_t code;
+    float d;
+    georefine_load_code_1s_warp32<14, block_georefine_e8_14b>(x, tid, code, d);
     const int2 q = georefine_decode_vec8_int8x4<14>(code);
-    dst_t * y = yy + 8 * tid;
+    float v[8];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        y[j + 0] = ggml_cuda_cast<dst_t>(d * (float)(int8_t)((q.x >> (8 * j)) & 0xFF));
-        y[j + 4] = ggml_cuda_cast<dst_t>(d * (float)(int8_t)((q.y >> (8 * j)) & 0xFF));
+        v[j + 0] = d * (float)(int8_t)((q.x >> (8 * j)) & 0xFF);
+        v[j + 4] = d * (float)(int8_t)((q.y >> (8 * j)) & 0xFF);
     }
+    georefine_store_vec8(yy + 8 * tid, v);
 }
 
 template<typename dst_t>
 static __device__ __forceinline__ void dequantize_georefine_e8_12b_2s(const void * vx, const int64_t ib, dst_t * yy, const int tid) {
-    const block_georefine_e8_12b_2s * x = (const block_georefine_e8_12b_2s *) vx;
-    const float d1 = 0.25f * __half2float(x[ib].d1);
-    const float d2 = 0.25f * __half2float(x[ib].d2);
-    const uint32_t c1 = georefine_extract_code<12>(x[ib].qs1, tid);
-    const uint32_t c2 = georefine_extract_code<12>(x[ib].qs2, tid);
+    const block_georefine_e8_12b_2s * x = (const block_georefine_e8_12b_2s *) vx + ib;
+    uint32_t c1, c2;
+    float d1, d2;
+    georefine_load_codes_12b_2s_warp32(x, tid, c1, c2, d1, d2);
     const int2 qa = georefine_decode_vec8_int8x4<12>(c1);
     const int2 qb = georefine_decode_vec8_int8x4<12>(c2);
-    dst_t * y = yy + 8 * tid;
+    float v[8];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        y[j + 0] = ggml_cuda_cast<dst_t>(d1 * (float)(int8_t)((qa.x >> (8 * j)) & 0xFF) + d2 * (float)(int8_t)((qb.x >> (8 * j)) & 0xFF));
-        y[j + 4] = ggml_cuda_cast<dst_t>(d1 * (float)(int8_t)((qa.y >> (8 * j)) & 0xFF) + d2 * (float)(int8_t)((qb.y >> (8 * j)) & 0xFF));
+        v[j + 0] = d1 * (float)(int8_t)((qa.x >> (8 * j)) & 0xFF) + d2 * (float)(int8_t)((qb.x >> (8 * j)) & 0xFF);
+        v[j + 4] = d1 * (float)(int8_t)((qa.y >> (8 * j)) & 0xFF) + d2 * (float)(int8_t)((qb.y >> (8 * j)) & 0xFF);
     }
+    georefine_store_vec8(yy + 8 * tid, v);
 }
 
 static __device__ __forceinline__ void dequantize_georefine_bw16(const void * vx, const int64_t ib, const int iqs, float2 & v) {
