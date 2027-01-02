@@ -25,21 +25,38 @@ from pathlib import Path
 from typing import Any
 
 
-PROMPT_PARITY = (
+def format_qwen3_chat(user_msg: str, thinking: bool = False) -> str:
+    if thinking:
+        return (
+            f"<|im_start|>user\n{user_msg}<|im_end|>\n"
+            "<|im_start|>assistant\n<think>\n"
+        )
+    return (
+        f"<|im_start|>user\n{user_msg}<|im_end|>\n"
+        "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    )
+
+
+PROMPT_PARITY = format_qwen3_chat(
     "Explain in clear technical detail how low-rank adaptation interacts with "
     "lattice vector quantization during autoregressive transformer decoding, "
-    "including memory bandwidth bounds and speculative multi-token verification:"
+    "including memory bandwidth bounds and speculative multi-token verification."
 )
 
 PROMPTS_MTP = [
-    (
+    format_qwen3_chat(
         "Write a clean Python implementation of a Fenwick tree (Binary Indexed Tree) "
         "supporting range-sum queries and point updates, followed by a brief proof of its "
         "O(log n) complexity."
     ),
-    (
+    format_qwen3_chat(
         "Summarize the architectural differences between gated linear delta-net layers "
         "and full grouped-query softmax attention layers in hybrid long-context language models."
+    ),
+    format_qwen3_chat(
+        "Prove that there are infinitely many prime numbers of the form 4k + 3, "
+        "showing every step carefully.",
+        thinking=True,
     ),
 ]
 
@@ -373,9 +390,12 @@ def main() -> int:
         res_unfused.get("completion_probabilities", []),
         res_fused.get("completion_probabilities", []),
     )
+    min_required_tokens = min(100, args.n_parity_tokens)
     kl_stats["kl_threshold"] = args.kl_threshold
+    kl_stats["min_required_tokens"] = min_required_tokens
     kl_stats["pass"] = (
-        kl_stats["mean_kl_unfused_to_fused"] < args.kl_threshold
+        kl_stats["n_tokens_compared"] >= min_required_tokens
+        and kl_stats["mean_kl_unfused_to_fused"] < args.kl_threshold
         and kl_stats["mean_kl_fused_to_unfused"] < args.kl_threshold
     )
     receipt["parity_smoke_200tok"] = kl_stats
