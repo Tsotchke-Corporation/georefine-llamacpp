@@ -277,16 +277,62 @@ def main() -> int:
     if args.lora:
         print(f"[provenance] lora  sha256 = {receipt['provenance']['lora_sha256']}")
 
-    # 1. llama-bench suite
+    # 1. llama-bench suite (base E8; llama-bench has no --lora CLI flag, so LoRA
+    #    fused vs unfused decode throughput is measured via llama-server below).
     print("[bench] running base E8 llama-bench...")
     receipt["bench_base"] = run_llama_bench(bench_bin, args.model, None)
+    for row in receipt["bench_base"]:
+        print(
+            f"[bench:base] pp={row.get('n_prompt')} tg={row.get('n_gen')} "
+            f"avg_ts={row.get('avg_ts', 0.0):.2f} +/- {row.get('stddev_ts', 0.0):.2f} tok/s"
+        )
 
+    def run_server_decode_bench(
+        label: str, extra: list[str], env: dict[str, str] | None = None
+    ) -> dict[str, Any]:
+        print(f"[bench:{label}] measuring live B=1 decode via llama-server (3 repeats x 128 tok)...")
+        proc_b, fh_b = start_server(
+            server_bin, args.model, args.port, extra, env=env,
+            log_path=args.out_dir / f"server_bench_{label}.log",
+        )
+        runs_b: list[dict[str, Any]] = []
+        try:
+            wait_server_ready(base_url)
+            # Warmup
+            post_completion(base_url, {
+                "prompt": PROMPTS_MTP[0], "n_predict": 32, "temperature": 0.0,
+                "seed": 1, "cache_prompt": False,
+            })
+            for rep in range(3):
+                resp = post_completion(base_url, {
+                    "prompt": PROMPTS_MTP[rep % len(PROMPTS_MTP)],
+                    "n_predict": 128,
+                    "temperature": 0.0,
+                    "seed": 100 + rep,
+                    "cache_prompt": False,
+                })
+                tm = resp.get("timings", {})
+                runs_b.append({
+                    "rep": rep,
+                    "prompt_n": int(tm.get("prompt_n") or 0),
+                    "prompt_per_second": float(tm.get("prompt_per_second") or 0.0),
+                    "predicted_n": int(tm.get("predicted_n") or 0),
+                    "predicted_per_second": float(tm.get("predicted_per_second") or 0.0),
+                })
+        finally:
+            stop_server(proc_b, fh_b)
+        avg_tg = sum(r["predicted_per_second"] for r in runs_b) / max(1, len(runs_b))
+        avg_pp = sum(r["prompt_per_second"] for r in runs_b) / max(1, len(runs_b))
+        print(f"[bench:{label}] avg tg128 = {avg_tg:.2f} tok/s | avg pp = {avg_pp:.2f} tok/s")
+        return {"avg_tg_tok_per_s": avg_tg, "avg_pp_tok_per_s": avg_pp, "runs": runs_b}
+
+    receipt["bench_server_base"] = run_server_decode_bench("server_base", [])
     if args.lora is not None:
-        print("[bench] running fused LoRA llama-bench...")
-        receipt["bench_lora_fused"] = run_llama_bench(bench_bin, args.model, args.lora)
-        print("[bench] running unfused LoRA llama-bench (GGML_CUDA_NO_LORA_FUSION=1)...")
-        receipt["bench_lora_unfused"] = run_llama_bench(
-            bench_bin, args.model, args.lora, env={"GGML_CUDA_NO_LORA_FUSION": "1"}
+        receipt["bench_lora_fused"] = run_server_decode_bench(
+            "lora_fused", ["--lora", str(args.lora)]
+        )
+        receipt["bench_lora_unfused"] = run_server_decode_bench(
+            "lora_unfused", ["--lora", str(args.lora)], env={"GGML_CUDA_NO_LORA_FUSION": "1"}
         )
 
     # 2. 200-token deterministic parity smoke & KL < 0.01 check (fused vs unfused)
@@ -341,11 +387,11 @@ def main() -> int:
     )
 
     # 3. Live B=1 draft-mtp benchmark (base, and with LoRA if supplied)
-    def run_mtp_suite(label: str, extra: list[str]) -> dict[str, Any]:
-        print(f"[mtp:{label}] launching llama-server --spec-type draft-mtp --draft-max {args.draft_max}...")
+    def run_mtp_suite(label: str, extra: list[str], draft_max: int) -> dict[str, Any]:
+        print(f"[mtp:{label}] launching llama-server --spec-type draft-mtp --spec-draft-n-max {draft_max}...")
         proc_m, fh_m = start_server(
             server_bin, args.model, args.port,
-            ["--spec-type", "draft-mtp", "--draft-max", str(args.draft_max), *extra],
+            ["--spec-type", "draft-mtp", "--spec-draft-n-max", str(draft_max), *extra],
             log_path=args.out_dir / f"server_mtp_{label}.log",
         )
         runs: list[dict[str, Any]] = []
@@ -392,7 +438,7 @@ def main() -> int:
             f"({f'{100.0 * agg_acc:.2f}%' if agg_acc is not None else 'n/a'})"
         )
         return {
-            "draft_max": args.draft_max,
+            "draft_max": draft_max,
             "aggregate_tok_per_s": agg_tps,
             "draft_n": tot_draft_n,
             "draft_n_accepted": tot_draft_acc,
@@ -400,9 +446,11 @@ def main() -> int:
             "runs": runs,
         }
 
-    receipt["mtp_base"] = run_mtp_suite("base", [])
+    if args.draft_max != 1:
+        receipt["mtp_base_d1"] = run_mtp_suite("base_d1", [], 1)
+    receipt["mtp_base"] = run_mtp_suite("base", [], args.draft_max)
     if args.lora is not None:
-        receipt["mtp_lora"] = run_mtp_suite("lora", ["--lora", str(args.lora)])
+        receipt["mtp_lora"] = run_mtp_suite("lora", ["--lora", str(args.lora)], args.draft_max)
 
     out_json = args.out_dir / "blackwell_verify_receipt.json"
     out_json.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
