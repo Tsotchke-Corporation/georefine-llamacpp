@@ -1230,6 +1230,14 @@ struct llm_graph_context {
     ggml_tensor * get_weight_scale(const ggml_tensor * w) const;
     ggml_tensor * get_input_scale(const ggml_tensor * w) const;
 
+    // return true if any active LoRA adapter targets weight w
+    bool has_lora_weight(ggml_tensor * w) const;
+
+    // build only the additive LoRA delta (B @ (scale * (A @ cur))) for weight w, or nullptr if none
+    ggml_tensor * build_lora_delta(
+              ggml_tensor * w,
+              ggml_tensor * cur) const;
+
     // do mat_mul, while optionally apply lora and the weight scale
     ggml_tensor * build_lora_mm(
               ggml_tensor * w,

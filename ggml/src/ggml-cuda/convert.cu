@@ -239,22 +239,31 @@ static __global__ void dequantize_block_iq1_m(const void * __restrict__ vx, dst_
 }
 
 template<typename dst_t>
-static __global__ void dequantize_block_georefine_e8_13b(const void * __restrict__ vx, dst_t * __restrict__ yy) {
-    const int64_t i = blockIdx.x;
+static __global__ void dequantize_block_georefine_e8_13b(const void * __restrict__ vx, dst_t * __restrict__ yy, const int64_t nb) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
+    if (i >= nb) {
+        return;
+    }
 
     dequantize_georefine_e8_13b(vx, i, yy + i*QK_GEOREFINE_E8, threadIdx.x);
 }
 
 template<typename dst_t>
-static __global__ void dequantize_block_georefine_e8_14b(const void * __restrict__ vx, dst_t * __restrict__ yy) {
-    const int64_t i = blockIdx.x;
+static __global__ void dequantize_block_georefine_e8_14b(const void * __restrict__ vx, dst_t * __restrict__ yy, const int64_t nb) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
+    if (i >= nb) {
+        return;
+    }
 
     dequantize_georefine_e8_14b(vx, i, yy + i*QK_GEOREFINE_E8, threadIdx.x);
 }
 
 template<typename dst_t>
-static __global__ void dequantize_block_georefine_e8_12b_2s(const void * __restrict__ vx, dst_t * __restrict__ yy) {
-    const int64_t i = blockIdx.x;
+static __global__ void dequantize_block_georefine_e8_12b_2s(const void * __restrict__ vx, dst_t * __restrict__ yy, const int64_t nb) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
+    if (i >= nb) {
+        return;
+    }
 
     dequantize_georefine_e8_12b_2s(vx, i, yy + i*QK_GEOREFINE_E8, threadIdx.x);
 }
@@ -429,22 +438,40 @@ static void dequantize_row_iq1_m_cuda(const void * vx, dst_t * y, const int64_t 
 template<typename dst_t>
 static void dequantize_row_georefine_e8_13b_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
     GGML_ASSERT(k % QK_GEOREFINE_E8 == 0);
-    const int nb = k / QK_GEOREFINE_E8;
-    dequantize_block_georefine_e8_13b<<<nb, 32, 0, stream>>>(vx, y);
+    const int64_t nb = k / QK_GEOREFINE_E8;
+    if (nb == 0) {
+        return;
+    }
+    constexpr int warps_per_block = 8;
+    const dim3 block_dims(32, warps_per_block, 1);
+    const dim3 block_nums((unsigned int) ((nb + warps_per_block - 1) / warps_per_block), 1, 1);
+    dequantize_block_georefine_e8_13b<<<block_nums, block_dims, 0, stream>>>(vx, y, nb);
 }
 
 template<typename dst_t>
 static void dequantize_row_georefine_e8_14b_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
     GGML_ASSERT(k % QK_GEOREFINE_E8 == 0);
-    const int nb = k / QK_GEOREFINE_E8;
-    dequantize_block_georefine_e8_14b<<<nb, 32, 0, stream>>>(vx, y);
+    const int64_t nb = k / QK_GEOREFINE_E8;
+    if (nb == 0) {
+        return;
+    }
+    constexpr int warps_per_block = 8;
+    const dim3 block_dims(32, warps_per_block, 1);
+    const dim3 block_nums((unsigned int) ((nb + warps_per_block - 1) / warps_per_block), 1, 1);
+    dequantize_block_georefine_e8_14b<<<block_nums, block_dims, 0, stream>>>(vx, y, nb);
 }
 
 template<typename dst_t>
 static void dequantize_row_georefine_e8_12b_2s_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
     GGML_ASSERT(k % QK_GEOREFINE_E8 == 0);
-    const int nb = k / QK_GEOREFINE_E8;
-    dequantize_block_georefine_e8_12b_2s<<<nb, 32, 0, stream>>>(vx, y);
+    const int64_t nb = k / QK_GEOREFINE_E8;
+    if (nb == 0) {
+        return;
+    }
+    constexpr int warps_per_block = 8;
+    const dim3 block_dims(32, warps_per_block, 1);
+    const dim3 block_nums((unsigned int) ((nb + warps_per_block - 1) / warps_per_block), 1, 1);
+    dequantize_block_georefine_e8_12b_2s<<<block_nums, block_dims, 0, stream>>>(vx, y, nb);
 }
 
 template<typename dst_t>

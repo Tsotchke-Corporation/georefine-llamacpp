@@ -6,6 +6,8 @@
 #include "georefine-bw16.cuh"
 
 #include <cstdint>
+#include <cstring>
+#include <type_traits>
 
 static __device__ __forceinline__ int get_int_b1(const void * x, const int & i32) {
     const uint8_t * x8 = (const uint8_t *) x;
@@ -1455,21 +1457,27 @@ static __device__ __forceinline__ float vec_dot_georefine_e8_1s_q8_1(
 
     const block_t * bq = (const block_t *) vbq + kbx;
 
+    uint32_t bits_lo, bits_hi;
+    float d_quarter;
+    georefine_load_4codes_1s_warp8<bits, block_t>(bq, iqs, bits_lo, bits_hi, d_quarter);
+
+    uint32_t codes[4];
+    georefine_extract_4codes<bits>(bits_lo, bits_hi, codes);
+
+    const block_q8_1 * yq = bq8_1 + iqs;
     int sumi = 0;
 #pragma unroll
     for (int l = 0; l < 4; ++l) {
-        const uint32_t code = georefine_extract_code<bits>(bq->qs, 4 * iqs + l);
-        const int2 q = georefine_decode_vec8_int8x4<bits>(code);
+        const int2 q = georefine_decode_vec8_int8x4<bits>(codes[l]);
 
-        const int u0 = get_int_b4(bq8_1[iqs].qs, 2 * l + 0);
-        const int u1 = get_int_b4(bq8_1[iqs].qs, 2 * l + 1);
+        const int u0 = get_int_b4(yq->qs, 2 * l + 0);
+        const int u1 = get_int_b4(yq->qs, 2 * l + 1);
 
         sumi = ggml_cuda_dp4a(q.x, u0, sumi);
         sumi = ggml_cuda_dp4a(q.y, u1, sumi);
     }
 
-    const float d = 0.25f * __half2float(bq->d) * __low2float(bq8_1[iqs].ds);
-    return d * sumi;
+    return (d_quarter * __low2float(yq->ds)) * sumi;
 }
 
 static __device__ __forceinline__ float vec_dot_georefine_e8_13b_q8_1(
@@ -1487,17 +1495,24 @@ static __device__ __forceinline__ float vec_dot_georefine_e8_12b_2s_q8_1(
 
     const block_georefine_e8_12b_2s * bq = (const block_georefine_e8_12b_2s *) vbq + kbx;
 
+    uint32_t b1_lo, b1_hi, b2_lo, b2_hi;
+    georefine_load_4codes_12b(bq->qs1, iqs, b1_lo, b1_hi);
+    georefine_load_4codes_12b(bq->qs2, iqs, b2_lo, b2_hi);
+
+    uint32_t c1[4], c2[4];
+    georefine_extract_4codes<12>(b1_lo, b1_hi, c1);
+    georefine_extract_4codes<12>(b2_lo, b2_hi, c2);
+
+    const block_q8_1 * yq = bq8_1 + iqs;
     int sumi1 = 0;
     int sumi2 = 0;
 #pragma unroll
     for (int l = 0; l < 4; ++l) {
-        const uint32_t c1 = georefine_extract_code<12>(bq->qs1, 4 * iqs + l);
-        const uint32_t c2 = georefine_extract_code<12>(bq->qs2, 4 * iqs + l);
-        const int2 q1 = georefine_decode_vec8_int8x4<12>(c1);
-        const int2 q2 = georefine_decode_vec8_int8x4<12>(c2);
+        const int2 q1 = georefine_decode_vec8_int8x4<12>(c1[l]);
+        const int2 q2 = georefine_decode_vec8_int8x4<12>(c2[l]);
 
-        const int u0 = get_int_b4(bq8_1[iqs].qs, 2 * l + 0);
-        const int u1 = get_int_b4(bq8_1[iqs].qs, 2 * l + 1);
+        const int u0 = get_int_b4(yq->qs, 2 * l + 0);
+        const int u1 = get_int_b4(yq->qs, 2 * l + 1);
 
         sumi1 = ggml_cuda_dp4a(q1.x, u0, sumi1);
         sumi1 = ggml_cuda_dp4a(q1.y, u1, sumi1);
@@ -1505,8 +1520,93 @@ static __device__ __forceinline__ float vec_dot_georefine_e8_12b_2s_q8_1(
         sumi2 = ggml_cuda_dp4a(q2.y, u1, sumi2);
     }
 
-    const float d8 = 0.25f * __low2float(bq8_1[iqs].ds);
-    return d8 * (__half2float(bq->d1) * sumi1 + __half2float(bq->d2) * sumi2);
+    half2 d12;
+    memcpy(&d12, &bq->d1, sizeof(half2));
+    const float2 d12f = __half22float2(d12);
+    const float d8 = 0.25f * __low2float(yq->ds);
+    return d8 * (d12f.x * sumi1 + d12f.y * sumi2);
+}
+
+// Multi-column E8 dot product (ncols_dst = 2..8): decodes each E8 weight block once
+// and accumulates across all active activation columns (accelerates draft-mtp verification).
+template <ggml_type type, int ncols_dst>
+static __device__ __forceinline__ void vec_dot_georefine_e8_multi_q8_1(
+        const void * __restrict__ vbq,
+        const block_q8_1 * __restrict__ y_base,
+        const int kbx,
+        const int iqs,
+        const int kby,
+        const uint32_t stride_col_y,
+        float out[ncols_dst]) {
+    if constexpr (type == GGML_TYPE_GEOREFINE_E8_13B || type == GGML_TYPE_GEOREFINE_E8_14B) {
+        constexpr int bits = (type == GGML_TYPE_GEOREFINE_E8_13B) ? 13 : 14;
+        using block_t = std::conditional_t<type == GGML_TYPE_GEOREFINE_E8_13B, block_georefine_e8_13b, block_georefine_e8_14b>;
+
+        const block_t * bq = (const block_t *) vbq + kbx;
+        uint32_t bits_lo, bits_hi;
+        float d_quarter;
+        georefine_load_4codes_1s_warp8<bits, block_t>(bq, iqs, bits_lo, bits_hi, d_quarter);
+
+        uint32_t codes[4];
+        georefine_extract_4codes<bits>(bits_lo, bits_hi, codes);
+
+        int sumi[ncols_dst] = {0};
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const int2 q = georefine_decode_vec8_int8x4<bits>(codes[l]);
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+                const block_q8_1 * yq = y_base + j * stride_col_y + kby + iqs;
+                const int u0 = get_int_b4(yq->qs, 2 * l + 0);
+                const int u1 = get_int_b4(yq->qs, 2 * l + 1);
+                sumi[j] = ggml_cuda_dp4a(q.x, u0, sumi[j]);
+                sumi[j] = ggml_cuda_dp4a(q.y, u1, sumi[j]);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+            const block_q8_1 * yq = y_base + j * stride_col_y + kby + iqs;
+            out[j] = (d_quarter * __low2float(yq->ds)) * sumi[j];
+        }
+    } else {
+        static_assert(type == GGML_TYPE_GEOREFINE_E8_12B_2S, "unexpected type in vec_dot_georefine_e8_multi_q8_1");
+        const block_georefine_e8_12b_2s * bq = (const block_georefine_e8_12b_2s *) vbq + kbx;
+
+        uint32_t b1_lo, b1_hi, b2_lo, b2_hi;
+        georefine_load_4codes_12b(bq->qs1, iqs, b1_lo, b1_hi);
+        georefine_load_4codes_12b(bq->qs2, iqs, b2_lo, b2_hi);
+
+        uint32_t c1[4], c2[4];
+        georefine_extract_4codes<12>(b1_lo, b1_hi, c1);
+        georefine_extract_4codes<12>(b2_lo, b2_hi, c2);
+
+        int sumi1[ncols_dst] = {0};
+        int sumi2[ncols_dst] = {0};
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const int2 q1 = georefine_decode_vec8_int8x4<12>(c1[l]);
+            const int2 q2 = georefine_decode_vec8_int8x4<12>(c2[l]);
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+                const block_q8_1 * yq = y_base + j * stride_col_y + kby + iqs;
+                const int u0 = get_int_b4(yq->qs, 2 * l + 0);
+                const int u1 = get_int_b4(yq->qs, 2 * l + 1);
+                sumi1[j] = ggml_cuda_dp4a(q1.x, u0, sumi1[j]);
+                sumi1[j] = ggml_cuda_dp4a(q1.y, u1, sumi1[j]);
+                sumi2[j] = ggml_cuda_dp4a(q2.x, u0, sumi2[j]);
+                sumi2[j] = ggml_cuda_dp4a(q2.y, u1, sumi2[j]);
+            }
+        }
+        half2 d12;
+        memcpy(&d12, &bq->d1, sizeof(half2));
+        const float2 d12f = __half22float2(d12);
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+            const block_q8_1 * yq = y_base + j * stride_col_y + kby + iqs;
+            const float d8 = 0.25f * __low2float(yq->ds);
+            out[j] = d8 * (d12f.x * sumi1[j] + d12f.y * sumi2[j]);
+        }
+    }
 }
 
 #define VDR_GEOREFINE_BW16_Q8_1_MMVQ 1

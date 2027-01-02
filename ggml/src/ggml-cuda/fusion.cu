@@ -7,6 +7,7 @@
 #include "fp8.cuh"
 #include "gated_delta_net.cuh"
 #include "inkling2.cuh"
+#include "lora.cuh"
 #include "mm.cuh"
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
@@ -2008,6 +2009,101 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
     return idxs[3] - i;
 }
 
+// Fuse rank-r LoRA delta subgraphs:
+//   MUL_MAT(A, x) -> [SCALE(s)] -> MUL_MAT(B, h) -> [ADD(res, ab)]
+// into Split-K vectorized A @ x + coalesced vectorized B @ (s * h) (+ res).
+static int ggml_cuda_try_fuse_lora(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    const ggml_tensor * node_a = cgraph->nodes[i];
+    if (node_a->op != GGML_OP_MUL_MAT || i + 1 >= cgraph->n_nodes) {
+        return 0;
+    }
+    if (ggml_get_src_scale(node_a, 0) != nullptr || ggml_get_op_params_i32(node_a, 1) != GGML_HINT_NONE) {
+        return 0;
+    }
+
+    const auto try_match = [&](const bool has_scale, const bool has_add) -> int {
+        const int idx_scale = has_scale ? i + 1 : -1;
+        const int idx_b     = i + (has_scale ? 2 : 1);
+        const int idx_add   = has_add ? idx_b + 1 : -1;
+        const int n_nodes   = 2 + (has_scale ? 1 : 0) + (has_add ? 1 : 0);
+        if (i + n_nodes > cgraph->n_nodes) {
+            return 0;
+        }
+
+        ggml_op ops[4];
+        int k = 0;
+        ops[k++] = GGML_OP_MUL_MAT;
+        if (has_scale) { ops[k++] = GGML_OP_SCALE; }
+        ops[k++] = GGML_OP_MUL_MAT;
+        if (has_add)   { ops[k++] = GGML_OP_ADD; }
+
+        const int out_idx = i + n_nodes - 1;
+        if (!ggml_can_fuse_subgraph(cgraph, i, n_nodes, ops, &out_idx, 1)) {
+            return 0;
+        }
+
+        float scale = 1.0f;
+        const ggml_tensor * b_in = node_a;
+        if (has_scale) {
+            const ggml_tensor * node_s = cgraph->nodes[idx_scale];
+            if (node_s->src[0] != node_a || ggml_get_op_params_f32(node_s, 1) != 0.0f) {
+                return 0;
+            }
+            scale = ggml_get_op_params_f32(node_s, 0);
+            b_in  = node_s;
+        }
+
+        const ggml_tensor * node_b = cgraph->nodes[idx_b];
+        if (node_b->src[1] != b_in || ggml_get_src_scale(node_b, 0) != nullptr ||
+                ggml_get_op_params_i32(node_b, 1) != GGML_HINT_NONE) {
+            return 0;
+        }
+
+        const ggml_tensor * bias = nullptr;
+        ggml_tensor * dst        = cgraph->nodes[out_idx];
+        if (has_add) {
+            if (dst->src[0] == node_b) {
+                bias = dst->src[1];
+            } else if (dst->src[1] == node_b) {
+                bias = dst->src[0];
+            } else {
+                return 0;
+            }
+            if (bias == node_b) {
+                return 0;
+            }
+        }
+
+        const ggml_tensor * A = node_a->src[0];
+        const ggml_tensor * x = node_a->src[1];
+        const ggml_tensor * B = node_b->src[0];
+
+        if (!ggml_cuda_can_fuse_lora_tensors(A, B, x, bias, dst)) {
+            return 0;
+        }
+
+        // Kernel 1 completes reading x before Kernel 2 writes dst, so dst may alias x.
+        // Kernel 2 reads bias[idx] element-for-element before writing dst[idx], so exact bias == dst aliasing is safe,
+        // while partial overlap with bias, A, or B is disallowed.
+        if (ggml_cuda_tensors_overlap(dst, A) || ggml_cuda_tensors_overlap(dst, B)) {
+            return 0;
+        }
+        if (bias != nullptr && dst->data != bias->data && ggml_cuda_tensors_overlap(dst, bias)) {
+            return 0;
+        }
+
+        ggml_cuda_op_lora_fused(*cuda_ctx, A, B, x, bias, dst, scale);
+        return n_nodes - 1;
+    };
+
+    // Check longest patterns first so ADD and SCALE are always absorbed when present.
+    if (int n = try_match(/*has_scale=*/ true,  /*has_add=*/ true))  { return n; }
+    if (int n = try_match(/*has_scale=*/ false, /*has_add=*/ true))  { return n; }
+    if (int n = try_match(/*has_scale=*/ true,  /*has_add=*/ false)) { return n; }
+    if (int n = try_match(/*has_scale=*/ false, /*has_add=*/ false)) { return n; }
+    return 0;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
@@ -2436,6 +2532,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 0;
     }
 
+    if (node->op == GGML_OP_MUL_MAT) {
+        if (int n = ggml_cuda_try_fuse_lora(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
+
     // mul_mat + add
     for (ggml_op op : { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT_ID }) {
         const ggml_op bias_op = op == GGML_OP_MUL_MAT ? GGML_OP_ADD : GGML_OP_ADD_ID;
@@ -2633,6 +2735,24 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
+        // Keep the inputs (including pre-computed LoRA/bias deltas) of a 5-node fused gate+bias/up+bias/GLU alive until the GLU so they cannot alias its output.
+        if (i + 4 < cgraph->n_nodes && cgraph->nodes[i + 4]->op == GGML_OP_GLU) {
+            const ggml_op op_mm  = cgraph->nodes[i]->op;
+            const ggml_op op_add = cgraph->nodes[i + 1]->op;
+            if ((op_mm == GGML_OP_MUL_MAT && op_add == GGML_OP_ADD &&
+                 cgraph->nodes[i + 2]->op == GGML_OP_MUL_MAT && cgraph->nodes[i + 3]->op == GGML_OP_ADD) ||
+                (op_mm == GGML_OP_MUL_MAT_ID && op_add == GGML_OP_ADD_ID &&
+                 cgraph->nodes[i + 2]->op == GGML_OP_MUL_MAT_ID && cgraph->nodes[i + 3]->op == GGML_OP_ADD_ID)) {
+                ggml_tensor * glu = cgraph->nodes[i + 4];
+                if ((glu->src[0] == cgraph->nodes[i + 1] && glu->src[1] == cgraph->nodes[i + 3]) ||
+                    (glu->src[0] == cgraph->nodes[i + 3] && glu->src[1] == cgraph->nodes[i + 1])) {
+                    add_alloc_deps(i, i + 4);
+                    i += 4;
+                    continue;
+                }
+            }
+        }
+
         // Keep the inputs of the fused gate/up/GLU MMQ kernel alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).
         if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
             ggml_tensor * glu  = cgraph->nodes[i + 2];

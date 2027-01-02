@@ -533,6 +533,12 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
         if (table_id == MMVQ_PARAMETERS_PASCAL_DP4A && ncols_dst == 1) {
             return 2;
         }
+        // GeoRefine E8 super-blocks (QK=256, 8 lanes/block -> 4 blocks/warp):
+        // 2 warps (8 blocks/iter) eliminates 25-37.5% K-tail warp waste on K=5120/6144/17408
+        // and halves shared-memory reduction while keeping high occupancy on Blackwell/Ada/Hopper.
+        if (type == GGML_TYPE_GEOREFINE_E8_13B || type == GGML_TYPE_GEOREFINE_E8_14B || type == GGML_TYPE_GEOREFINE_E8_12B_2S) {
+            return 2;
+        }
         switch (ncols_dst) {
             case 1:
             case 2:
@@ -690,6 +696,7 @@ static constexpr __host__ __device__ bool mmvq_two_rows_ncols1(ggml_type type) {
         case GGML_TYPE_IQ1_M:
         case GGML_TYPE_GEOREFINE_E8_13B:
         case GGML_TYPE_GEOREFINE_E8_14B:
+        case GGML_TYPE_GEOREFINE_E8_12B_2S:
         case GGML_TYPE_GEOREFINE_BW16:
             return true;
         default:
@@ -795,7 +802,7 @@ static __global__ void mul_mat_vec_q(
     constexpr int rows_per_cuda_block = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
 
-    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
+    [[maybe_unused]] constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
 
     const     int tid = warp_size*threadIdx.y + threadIdx.x;
     const     int row0 = rows_per_cuda_block*blockIdx.x;
@@ -954,16 +961,30 @@ static __global__ void mul_mat_vec_q(
         }
 #endif
 
-#pragma unroll
-        for (int j = 0; j < ncols_dst; ++j) {
+        if constexpr (ncols_dst > 1 && !has_fusion &&
+                (type == GGML_TYPE_GEOREFINE_E8_13B || type == GGML_TYPE_GEOREFINE_E8_14B || type == GGML_TYPE_GEOREFINE_E8_12B_2S)) {
 #pragma unroll
             for (int i = 0; i < rows_per_cuda_block; ++i) {
-                tmp[j][i] += vec_dot_q_cuda(
-                    vx, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
-                if constexpr (has_fusion) {
-                    if (use_gate) {
-                        tmp_gate[j][i] += vec_dot_q_cuda(
-                            vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                float col_dots[ncols_dst];
+                vec_dot_georefine_e8_multi_q8_1<type, ncols_dst>(
+                    vx, y, kbx_offset + i*stride_row_x + kbx, kqs, kby, stride_col_y, col_dots);
+#pragma unroll
+                for (int j = 0; j < ncols_dst; ++j) {
+                    tmp[j][i] += col_dots[j];
+                }
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+#pragma unroll
+                for (int i = 0; i < rows_per_cuda_block; ++i) {
+                    tmp[j][i] += vec_dot_q_cuda(
+                        vx, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                    if constexpr (has_fusion) {
+                        if (use_gate) {
+                            tmp_gate[j][i] += vec_dot_q_cuda(
+                                vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                        }
                     }
                 }
             }
@@ -1100,7 +1121,7 @@ static __global__ void mul_mat_vec_q_moe(
     constexpr int vdr = get_vdr_mmvq(type);
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
 
-    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
+    [[maybe_unused]] constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
 
     const bool shared_expert = has_fusion && fusion.shared_up && blockIdx.y == gridDim.y - 1;
     if (shared_expert) {
